@@ -133,6 +133,35 @@ test("typecheck and lint failures report their first diagnostics", () => {
   ]);
 });
 
+test("bounded capture keeps machine-formatted compiler errors and the gate's explicit test identity", () => {
+  const collector = verificationDiagnosticCollector();
+  collector.add(Buffer.from([
+    "src/noisy.test.ts:",
+    "(fail) not the gate's reported test [0.2ms]",
+    "Landing failure summary:",
+    "FAIL rejects duplicate columns",
+    "  first error: AssertionError: expected one column",
+    "ERROR src/View.svelte:5:3 (ts): Property 'x' does not exist",
+    "Failure cause: core compiler exited during shutdown",
+  ].join("\n")));
+  const { output } = collector.finish();
+  const summary = summarizeVerificationFailure({ code: 1, stderr: output });
+  assert.deepEqual(section(summary, "Failing tests"), ["rejects duplicate columns"]);
+  assert.deepEqual(section(summary, "First error"), ["AssertionError: expected one column"]);
+  assert.match(summary, /Failure cause: core compiler exited during shutdown/);
+  const compiler = verificationDiagnosticCollector();
+  compiler.add(Buffer.from("ERROR src/View.svelte:5:3 (ts): Property 'x' does not exist"));
+  assert.deepEqual(section(summarizeVerificationFailure({ code: 1, stdout: compiler.finish().output }), "First diagnostics"), [
+    "ERROR src/View.svelte:5:3 (ts): Property 'x' does not exist",
+  ]);
+});
+
+test("a silent failed command reports the observed exit without pretending a test failed", () => {
+  const summary = summarizeVerificationFailure({ code: 139 });
+  assert.match(summary, /No diagnostic output captured \(exit 139\)/);
+  assert.deepEqual(section(summary, "Failing tests"), []);
+});
+
 test("a gate's explicit causes lead the reason despite generic diagnostics and a warnings-only tail", () => {
   const cause = "core typecheck: src/a.ts:7:3: Parameter 'error' implicitly has an 'any' type. (ts)";
   const warnings = Array.from({ length: 40 }, (_, index) => `Warn: unused selector .cell-${index} (svelte)`);

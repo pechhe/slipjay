@@ -26,7 +26,7 @@ const TIMEOUT = /\b(?:Test|Hook|this test) timed out\b|\btimed out after \d+ ?ms
 const SCRIPT_EXIT = /^error: script ".*" exited with code/;
 const ASSERTION = /AssertionError|ERR_ASSERTION|^error: expect\(|expected .* to /;
 const ERROR_START = /^(?:[A-Z]\w*(?:Error|Exception)(?: \[\w+\])?|Error|error|panic):/;
-const DIAGNOSTIC = /\berror\b[^:]*:|\berror TS\d+|^\s*×\s|^Error: /;
+const DIAGNOSTIC = /\berror\b[^:]*:|\berror TS\d+|^\s*×\s|^Error: |^\s*ERROR\s+\S+:\d+:\d+\b/;
 const POSITION = /[\w./-]+\.[a-z]+(?::\d+:\d+|\(\d+,\d+\))/;
 // svelte-check prints "<path>:L:C" then "Error:" / "Warn:" / "Hint:", then a source fragment; only Error blocks matter.
 const POSITION_ONLY = /^.+\.[a-z]+(?::\d+:\d+|\(\d+,\d+\))$/;
@@ -125,6 +125,8 @@ export function testError(lines: string[], test: string): string[] {
     const trimmed = lines[index]!.trim();
     const forward = /^FAIL\s+(.+)$/.exec(trimmed)?.[1]?.trim() === test || /^not ok \d+ - (.+)$/.exec(trimmed)?.[1] === name;
     if (forward) {
+      const declared = /^\s+first error: (.+)$/.exec(lines[index + 1] ?? "")?.[1];
+      if (declared) return [declared];
       let end = index + 1;
       while (end < lines.length && !/^(?:FAIL\b|⎯|not ok |ok \d+ - )/.test(lines[end]!.trim())) end++;
       const block = lines.slice(index + 1, end);
@@ -196,6 +198,7 @@ export function summarizeVerificationFailure(result: VerificationFailureResult):
   }
   const locations = lines.filter((line) => POSITION.test(line) && /^\s*(?:❯|at\b|test at\b)/.test(line));
   if (locations.length) sections.push(["Locations:", ...[...new Set(locations)].slice(0, MAX_DIAGNOSTICS).map((line) => `  ${clip(line.trim())}`)].join("\n"));
+  if (!lines.length) sections.push(`No diagnostic output captured${typeof result.code === "number" ? ` (exit ${result.code})` : ""}.`);
   if (lines.length) sections.push([`Output tail (last ${Math.min(TAIL_LINES, lines.length)} of ${lines.length} lines):`,
     ...lines.slice(-TAIL_LINES).map(clip)].join("\n"));
   const summary = sections.join("\n");
@@ -267,7 +270,8 @@ export function verificationDiagnosticCollector(redact: (value: string) => strin
     else if (POSITION_ONLY.test(trimmed)) softBlock = false;
     if (softBlock) { previous = value; context = 0; return; }
     const relevant = ERROR_START.test(trimmed) || DIAGNOSTIC.test(value) || ASSERTION.test(trimmed) || TIMEOUT.test(value)
-      || /^(?:FAIL\s|[×✖]\s|\(fail\)\s|not ok \d+|test at |error: script |\$ )/.test(trimmed);
+      || FAILURE_SUMMARY.test(trimmed)
+      || /^(?:FAIL\s|Failure cause: |[×✖]\s|\(fail\)\s|not ok \d+|test at |error: script |\$ )/.test(trimmed);
     if (relevant) {
       if (testFile && context === 0 && testFile !== previous.trim()) retain(testFile);
       if (previous && context === 0 && (POSITION.test(previous) || /\.(?:test|spec)\.[cm]?[jt]sx?:$/.test(previous.trim()))) retain(previous);

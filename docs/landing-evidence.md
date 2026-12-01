@@ -602,9 +602,10 @@ recorded failed event, classification and stage health, so reports read old and 
 category and failing tests are shown per night by `slipjay audit status`, and `slipjay metrics` counts failed landings
 and audits per repository by category with the machine time their commands ran (`Failed landings and audits`).
 
-A failure's summary names the error of the failing test itself: the error block printed after its `FAIL <test>` line
-(Vitest, node:test) or before its `(fail) <test>` line (Bun), not the first error anywhere in the output. When the
-output attributes no block to the test, the first error in the output is shown as before.
+A failure's summary names the error of the failing test itself: its explicit `first error:` line, the error block
+printed after its failure (Vitest, node:test), or before its `(fail) <test>` line (Bun). If a named test has no
+attributed error, the summary does not borrow another test's error. A command that exits without diagnostic output
+reports that absence and the observed exit code, not an inferred test or compiler failure.
 
 **Naming a failure.** A gate command names what failed, for the classification and for `slipjay land`'s
 structured failure (`outcome.classification`, per check in `checks`), by ending its
@@ -618,8 +619,8 @@ Failure cause: <a cause that is not a test, such as "core typecheck: error TS232
 ```
 
 The `Landing failure summary:` (or `Failure summary:`) line opens it. One `FAIL` line per
-failing test, each optionally followed directly by one `  first error:` line, which pairs
-them in `firstErrors`; one `Failure cause:` line per failure that names no test, collected
+failing test (name only if the file is unknown), each optionally followed directly by one `  first error:` line,
+which pairs them in `firstErrors`; one `Failure cause:` line per failure that names no test, collected
 in `failureCauses`. Both are absent when the output named none. When the output carries
 a summary, its `FAIL` lines are the failing tests: none is inferred from the output
 around it, so a test file a runner printed relative to its package, or a recap filed
