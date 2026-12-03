@@ -76,7 +76,7 @@ function stand() {
       return result("gate passed");
     }
     if (script.includes("tar -C")) return result(archive);
-    if (script.includes("git write-tree")) return result(`${drift ? "changed" : tree}\n${memoryAfter}`);
+    if (script.includes("git write-tree")) return result(`${drift ? "changed\nchanged path docs/report.md;\nchanged path packages/renamed file;" : tree}\n${memoryAfter}`);
     return result();
   };
   const make = (place?: number, check = false) => machineVerification("peach-box", { ssh: "peach-box", root: "/gate-root", account: "ubuntu" }, { run, ...place === undefined ? {} : { place }, ...check ? { check } : {} });
@@ -110,7 +110,8 @@ test("fixed SSH attempt transfers the candidate, isolates command paths and labe
   await assert.rejects(open(m), /busy/);
   assert.equal(a.executor.host, "machine:peach-box");
   assert.equal((await a.executor.run(command)).stdout, "gate passed");
-  s.drift(); assert.equal((await a.finish()).tree, null);
+  s.drift();
+  assert.deepEqual(await a.finish(), { tree: null, trackedChanges: 2, changedPaths: ["docs/report.md", "packages/renamed file"], usage: null });
   await a.close(); assert.equal(m.available(), true);
   const gate = s.scripts.find((script) => script.includes("slipjay-command-"))!;
   const label = gate.match(/SLIPJAY_DOCKER_LABEL=slipjay.attempt=([a-f0-9]{32})/)![1]!;

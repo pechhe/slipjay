@@ -1597,12 +1597,16 @@ export function createRunnerQueue(input: {
     async function closeRemote({ attempt, started, placement, place }: GateAttempt, options?: { discard?: boolean; wait?: boolean }): Promise<void> {
       try {
         if (options?.discard) return;
-        const after = await attempt.finish();
+        const { changedPaths, ...after } = await attempt.finish();
         append(operation.id, { type: "remote_verification", phase: "finished", machine: attempt.machine, ...after, machineMs: Date.now() - started });
         if (after.memory?.oomKills)
           progress(`[verify] ${attempt.executor.host}'s memory limit killed ${after.memory.oomKills} process(es) in this gate (peak ${Math.round(after.memory.peakBytes / 1024 ** 3)} GB): a failing check may be the limit, not the candidate`);
-        if (after.tree !== attempt.tree)
-          throw new GateDrift(`The gate changed ${after.trackedChanges} file(s) of the candidate on ${attempt.executor.host}; its result is not evidence for the candidate`);
+        if (after.tree !== attempt.tree) {
+          const shown = changedPaths?.slice(0, 10) ?? [];
+          const omitted = after.trackedChanges - shown.length;
+          const paths = shown.length ? `; changed paths: ${shown.join(", ")}${omitted > 0 ? ` (+${omitted} more)` : ""}` : "";
+          throw new GateDrift(`The gate changed ${after.trackedChanges} file(s) of the candidate on ${attempt.executor.host}${paths}; its result is not evidence for the candidate`);
+        }
       } finally {
         // A machine place whose cleanup cannot be confirmed quarantines itself (machine-verifier.ts); that is the place's
         // problem, not the candidate's, so it neither fails a green gate nor hides a gate that changed the candidate.

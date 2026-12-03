@@ -59,7 +59,23 @@ export function failureCauses(lines: string[]): string[] {
   return lines.flatMap((line) => /^Failure cause: (.+)$/.exec(line.trim())?.[1]?.trim() ?? []);
 }
 
-/** Failing test identities from Vitest, Bun test and node:test (TAP or spec) output. */
+export function pytestFailure(line: string) {
+  const match = /^FAILED\s+([^\s:]+\.py)::([^\s\[]+)(.*)$/.exec(line.trim());
+  if (!match) return;
+  const [, file = "", name = "", suffix = ""] = match;
+  if (!suffix.startsWith("[")) return { file, name };
+  // The diagnostic separator is outside the parameter ID, which can itself contain brackets and " - ".
+  let depth = 0;
+  for (let index = 0; index < suffix.length; index++) {
+    if (suffix[index] === "[") depth++;
+    if (suffix[index] === "]" && --depth === 0 && /^(?:\s+-\s+|$)/.test(suffix.slice(index + 1)))
+      return { file, name: name + suffix.slice(0, index + 1) };
+  }
+  // An unbalanced ID is ambiguous; keep the whole suffix rather than collapsing different cases.
+  return { file, name: name + suffix };
+}
+
+/** Failing test identities from Vitest, Bun test, pytest and node:test (TAP or spec) output. */
 export function failingTests(lines: string[]): string[] {
   // The gate named its failures itself: nothing is inferred from the output around them.
   const summary = lines.findLastIndex((line) => FAILURE_SUMMARY.test(line.trim()));
@@ -70,7 +86,9 @@ export function failingTests(lines: string[]): string[] {
   for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
     let match: RegExpExecArray | null;
+    const pytest = pytestFailure(trimmed);
     if ((match = /^FAIL\s+(.+)$/.exec(trimmed))) found.push(match[1]!);
+    else if (pytest) found.push(`${pytest.file} > ${pytest.name}`);
     else if ((match = /^×\s+(.+?)(?:\s+[\d.]+m?s)?$/.exec(trimmed))) {
       const name = match[1]!;
       if (!found.some((identity) => identity === name || identity.endsWith(` > ${name}`))) found.push(name);
@@ -270,7 +288,7 @@ export function verificationDiagnosticCollector(redact: (value: string) => strin
     else if (POSITION_ONLY.test(trimmed)) softBlock = false;
     if (softBlock) { previous = value; context = 0; return; }
     const relevant = ERROR_START.test(trimmed) || DIAGNOSTIC.test(value) || ASSERTION.test(trimmed) || TIMEOUT.test(value)
-      || FAILURE_SUMMARY.test(trimmed)
+      || FAILURE_SUMMARY.test(trimmed) || pytestFailure(trimmed) !== undefined
       || /^(?:FAIL\s|Failure cause: |[×✖]\s|\(fail\)\s|not ok \d+|test at |error: script |\$ )/.test(trimmed);
     if (relevant) {
       if (testFile && context === 0 && testFile !== previous.trim()) retain(testFile);

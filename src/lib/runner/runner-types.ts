@@ -753,7 +753,7 @@ export interface RemoteAttempt {
   /** The checkout's files after the gate: `tree` null, and a count, when they no longer match the candidate. */
   /** `memory`: a fixed machine's whole-attempt memory peak and out-of-memory kills, so a kill inside its limit is not
    * mistaken for the candidate's own failure. */
-  finish(): Promise<{ tree: string | null; trackedChanges: number; usage: RemoteUsage | null; memory?: AttemptMemory }>;
+  finish(): Promise<{ tree: string | null; trackedChanges: number; changedPaths?: string[]; usage: RemoteUsage | null; memory?: AttemptMemory }>;
   /** Stop everything the attempt started on the machine. */
   close(): Promise<void>;
 }

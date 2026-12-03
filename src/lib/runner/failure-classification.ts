@@ -1,6 +1,6 @@
 import { OWNER_KILL_REASON } from "./runner-contract.ts";
 import type { ClassifiedCheck, ClassifiedFact, FailureCategory, FailureEvent, FirstError, Operation, OperationEvent, RunRecord, StoredEvent, VerificationFailureRef } from "./runner-types.ts";
-import { diagnostics, failingTests, failureCauses, outputLines, withoutAliases } from "../infra/verification-failure.ts";
+import { diagnostics, failingTests, failureCauses, outputLines, pytestFailure, withoutAliases } from "../infra/verification-failure.ts";
 
 /** Rule 3 adds the failure category (`category`): regression, flake, infrastructure, moved base or unresolved. */
 export const FAILURE_RULE_VERSION = 3;
@@ -44,7 +44,7 @@ export function parseFailureOutput(output: string): { failingTests: string[]; di
   const ranMarker = lines.some((line) => {
     const text = line.trim();
     return /^(?:FAIL\s+.+ > |[×✓]\s+.+(?: > |[\d.]+m?s$)|\(fail\)\s+\S|\(pass\)\s+\S|not ok \d+\s+-\s+\S|ok \d+\s+-\s+\S)/.test(text)
-      || /^✖\s+.+\s+\([\d.]+m?s\)$/.test(text);
+      || /^✖\s+.+\s+\([\d.]+m?s\)$/.test(text) || pytestFailure(text) !== undefined;
   });
   return {
     failingTests: boundedUnique(tests),

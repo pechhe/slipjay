@@ -49,6 +49,8 @@ const NAMED = /[\w./[\]-]+\.(?:[cm]?[jt]sx?|svelte|sql|json|py)(?::\d+|\(\d+,\d+
 // The gate's own count; a line that only echoes the failed command; and a lint report's bare `line:col  error` line, whose
 // message may name the shared component's source but never the file the error is in.
 const UNNAMED_SUMMARY = /without a named test|Related landing tests failed|^\s*(?:\$ |Required verification failed|\d+:\d+\s+error\s)/;
+// Integrity failures name paths in the runner’s reason, not in a test or compiler diagnostic.
+const LOCATED_GATE_DRIFT = /^The gate changed \d+ file\(s\) of the candidate on [^;\n]+; changed paths: .+; its result is not evidence for the candidate$/;
 
 const text = (attempt: Attempt): string => {
   const fact = attempt.classified;
@@ -63,7 +65,7 @@ function classify(attempt: Attempt, landedLater: (attempt: Attempt, sameSource: 
   const all = text(attempt);
   const named = fact?.failingTests.length ? `${fact.failingTests.length} failing: ${fact.failingTests[0]}` : firstLine(fact?.failureCauses?.[0] ?? reason);
   const unnamed = (failure: LandingFailureClass) => failure !== "conflict" && failure !== "infrastructure" && fact?.cause !== "policy"
-    && !fact?.failingTests.length && !fact?.firstErrors?.length
+    && !fact?.failingTests.length && !fact?.firstErrors?.length && !LOCATED_GATE_DRIFT.test(reason)
     && ![...fact?.failureCauses ?? [], ...fact?.diagnostics ?? []].some((line) => !UNNAMED_SUMMARY.test(line) && NAMED.test(line));
   const is = (failure: LandingFailureClass, evidence: string) => ({ class: failure, evidence, unnamed: unnamed(failure) });
   if (fact?.cause === "conflict") return is("conflict", firstLine(reason));

@@ -94,7 +94,7 @@ test("unconfirmed machine cleanup neither fails a green gate nor hides a gate th
     assert.equal(green?.type, "landed", JSON.stringify(green));
     const drifted = await f.land(f.submit(await f.candidate("mutate")));
     assert.equal(drifted?.type, "failed", JSON.stringify(drifted));
-    assert.match(drifted?.type === "failed" ? drifted.reason : "", /changed 1 file.*machine:peach-box/);
+    assert.match(drifted?.type === "failed" ? drifted.reason : "", /changed 1 file.*machine:peach-box; changed paths: mutate;/);
   } finally { await f.dispose(); }
 });
 

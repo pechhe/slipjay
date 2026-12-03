@@ -55,6 +55,21 @@ test("classifies each failed landing by what the ledger shows, first matching cl
   assert.match(formatLandingFailures(report), /flake 2, catchable 2, gate 2, infrastructure 2, conflict 1; 2 named no test or location/);
 });
 
+test("names integrity refusals by their recorded paths, including paths without extensions", () => {
+  const reason = "The gate changed 1 file(s) of the candidate on machine:peach-box";
+  const events: StoredEvent[] = [false, true].flatMap((located, index) => {
+    const operationId = `drift-${index}`;
+    return [
+      { seq: index * 3 + 1, at: at(index), operationId, event: { type: "submitted", repo: "Acme/App", changeId: operationId, commitId: operationId, bookmark: "b", submittedBy: "author" } },
+      { seq: index * 3 + 2, at: at(index), operationId, event: fact("gate") },
+      { seq: index * 3 + 3, at: at(index), operationId, event: { type: "failed", stage: "screening", reason: `${reason}${located ? "; changed paths: README" : ""}; its result is not evidence for the candidate` } },
+    ];
+  });
+  const { failures } = landingFailures(events, "acme/app", { since: at(0) });
+  assert.deepEqual(failures.map(({ class: kind, unnamed }) => [kind, unnamed]), [["gate", true], ["gate", false]]);
+  assert.match(failures[1]!.evidence, /changed paths: README;/);
+});
+
 test("a window reads the first N attempts from its start, and judges each by what landed after the window", () => {
   const first = landingFailures(rows, "acme/app", { since: at(20), first: 2 });
   assert.deepEqual(first.failures.map((failure) => [failure.operationId, failure.class]), [["timeout", "flake"]]);

@@ -2,7 +2,7 @@ import { readdir, readlink, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { runBoundedProcess } from "../infra/bounded-process.ts";
-import { worktreeTree } from "./remote-attempt.ts";
+import { readWorktreeComparison, worktreeComparison, worktreeTree } from "./remote-attempt.ts";
 import type { Executor, RemoteAttempt, RemoteMachine } from "./runner-types.ts";
 
 /** The git-dir entry holding this checkout's last refreshed tree index, outside `.git/index`, which jj rewrites. */
@@ -40,10 +40,7 @@ export async function openHostAttempt(input: {
   return {
     executor, machine, tree, usage: null,
     async finish() {
-      const now = await checkoutTree(checkout, tree, cache);
-      if (now === tree) return { tree, trackedChanges: 0, usage: null };
-      const changed = (await gitOutput(checkout, ["diff", "--name-only", tree, now]).catch(() => "")).split("\n").filter(Boolean).length;
-      return { tree: null, trackedChanges: Math.max(changed, 1), usage: null };
+      return { ...readWorktreeComparison(tree, await readTreeOutput(checkout, worktreeComparison(tree, cache))), usage: null };
     },
     close: () => stopCheckoutProcesses(checkout),
   };
@@ -63,9 +60,13 @@ async function gitOutput(cwd: string, args: string[]): Promise<string> {
 
 /** The checkout's files as a tree, exactly as a boat VM reads its own (`worktreeTree`). */
 async function checkoutTree(checkout: string, tree: string, cache?: string): Promise<string> {
-  const result = await runBoundedProcess({ executable: "bash", args: ["-c", worktreeTree(tree, cache)], cwd: checkout, timeoutMs: CONTROL_TIMEOUT_MS, maxOutputBytes: CONTROL_OUTPUT, env: process.env });
+  return (await readTreeOutput(checkout, worktreeTree(tree, cache))).split("\n").at(-1) ?? "";
+}
+
+async function readTreeOutput(checkout: string, script: string): Promise<string> {
+  const result = await runBoundedProcess({ executable: "bash", args: ["-c", script], cwd: checkout, timeoutMs: CONTROL_TIMEOUT_MS, maxOutputBytes: CONTROL_OUTPUT, env: process.env });
   if (result.exitCode !== 0) throw new Error(`Host executor unavailable (setup): could not read ${checkout}'s tree: ${result.stderr.trim().slice(-1000)}`);
-  return result.stdout.trim().split("\n").at(-1) ?? "";
+  return result.stdout.trimEnd();
 }
 
 /**

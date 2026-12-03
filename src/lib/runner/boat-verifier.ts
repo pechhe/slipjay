@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { runBoundedProcess, type BoundedProcessRequest, type BoundedProcessResult } from "../infra/bounded-process.ts";
-import { collectRemoteReports, frozenInstall, receiveBuildCommit, receiveCandidate, remoteFiles, remoteCommand, shellWord, sshFailed, worktreeTree, loopbackPort, SETUP_TIMEOUT_MS, CONTROL_OUTPUT } from "./remote-attempt.ts";
+import { collectRemoteReports, frozenInstall, receiveBuildCommit, receiveCandidate, remoteFiles, remoteCommand, readWorktreeComparison, shellWord, sshFailed, worktreeComparison, worktreeTree, loopbackPort, SETUP_TIMEOUT_MS, CONTROL_OUTPUT } from "./remote-attempt.ts";
 export { remoteCommand, shellWord, worktreeTree, loopbackPort } from "./remote-attempt.ts";
 import { TEST_REPORT_DIR_ENV } from "./test-reports.ts";
 import type { MachineLease, RemoteAttempt, RemoteMachine, RemoteOpenFailure, RemoteVerification, RunnerConfig, RuntimeIdentity } from "./runner-types.ts";
@@ -426,12 +426,8 @@ repo=$(cat ~/.slipjay-repo 2>/dev/null || echo ~/repo); [ -d "$repo" ] && { git 
             executor, machine: machineInfo, tree, usage: billed,
             async finish() {
               // What the checkout holds now, against the candidate itself: colocated jj keeps Git's HEAD at its parent.
-              const after = await control(vm, "read the checkout", `cd ${shellWord(checkout)}
-  now=$(${worktreeTree(tree)})
-  echo "tree $now"; echo "changed $(git diff --name-only ${shellWord(tree)} "$now" | wc -l)"`);
-              const read = (label: string) => after.split("\n").findLast((entry) => entry.startsWith(`${label} `))?.slice(label.length + 1) ?? "";
-              const changed = Number(read("changed")) || 0;
-              return { tree: read("tree") === tree ? tree : null, trackedChanges: read("tree") === tree ? 0 : Math.max(changed, 1), usage: await usage(vm) };
+              const output = await control(vm, "read the checkout", `cd ${shellWord(checkout)}\n${worktreeComparison(tree)}`);
+              return { ...readWorktreeComparison(tree, output), usage: await usage(vm) };
             },
             async close() {
               if (master) await run({ executable: "ssh", args: ["-S", socket, "-O", "exit", `user@${vm.host}`], cwd: tmpdir(), timeoutMs: BOAT_TIMEOUT_MS,

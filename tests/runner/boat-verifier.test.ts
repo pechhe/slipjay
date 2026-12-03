@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { boatVerification, FENCE_SCRIPT, isSlotVm, loopbackPort, poolName, remoteCommand, REMOVE_CONTAINERS, START_KEPT_CONTAINERS, worktreeTree } from "../../src/lib/runner/boat-verifier.ts";
 
+import { readWorktreeComparison, worktreeComparison } from "../../src/lib/runner/remote-attempt.ts";
+
 const result = (stdout: string, exitCode = 0, stderr = ""): BoundedProcessResult => ({ stdout, stderr, stdoutTruncated: false, stderrTruncated: false,
   finishedAt: new Date().toISOString(), exitCode, signal: null, timedOut: false, cancelled: false, outputSha256: "" });
 
@@ -367,6 +369,26 @@ test("the lease's fence ends an earlier lease's sessions, kills one that ignores
   assert.equal(fence("terminate"), 0, "the earlier session ended");
   assert.equal(fence("kill"), 0, "a session that ignores its terminate is killed");
   assert.equal(fence("never"), 1, "a session that will not end refuses the lease");
+});
+
+test("the gate comparison names the actual changed, removed and added paths", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "slipjay-gate-paths-"));
+  try {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    git("init", "-q");
+    writeFileSync(join(cwd, "touched "), "before");
+    writeFileSync(join(cwd, "removed"), "before");
+    git("add", ".");
+    const tree = git("write-tree");
+    const inspect = () => readWorktreeComparison(tree, execFileSync("bash", ["-c", worktreeComparison(tree)], { cwd, encoding: "utf8" }).trim());
+    assert.deepEqual(inspect(), { tree, trackedChanges: 0 });
+    writeFileSync(join(cwd, "touched "), "after");
+    rmSync(join(cwd, "removed"));
+    writeFileSync(join(cwd, "added"), "after");
+    assert.deepEqual(inspect(), { tree: null, trackedChanges: 3, changedPaths: ["added", "removed", "touched "] });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
 
 test("the checkout's tree keeps a tracked file that matches an ignore rule", () => {

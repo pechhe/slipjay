@@ -38,6 +38,22 @@ fi
 GIT_INDEX_FILE="$index" git add -A . && tree=$(GIT_INDEX_FILE="$index" git write-tree) || exit 1${cache ? `
 { cp "$index" ${shellWord(cache)}.new && mv ${shellWord(cache)}.new ${shellWord(cache)}; } 2>/dev/null || true` : ""}
 echo "$tree"`;
+
+/** Read once, then diff the exact observed tree only when it differs. Git quotes paths with control characters. */
+export const worktreeComparison = (expected: string, cache?: string) => `now=$(${worktreeTree(expected, cache)}) || exit 1
+printf '%s\\n' "$now"
+if [ "$now" != ${shellWord(expected)} ]; then
+  # The trailing delimiter lets transports trim their output without trimming a filename.
+  git diff --no-renames --name-only ${shellWord(expected)} "$now" -- | sed 's/.*/changed path &;/'
+fi`;
+
+export function readWorktreeComparison(expected: string, output: string) {
+  const [observed, ...lines] = output.split("\n");
+  if (observed === expected) return { tree: expected, trackedChanges: 0 };
+  const changedPaths = lines.flatMap((line) => /^changed path (.+);$/.exec(line)?.[1] ?? []);
+  return { tree: null, trackedChanges: Math.max(changedPaths.length, 1), changedPaths };
+}
+
 export const SETUP_TIMEOUT_MS = 900_000;
 export const CONTROL_OUTPUT = 1024 * 1024;
 

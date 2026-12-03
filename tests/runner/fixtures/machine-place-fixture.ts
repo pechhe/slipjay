@@ -27,7 +27,7 @@ export function places() {
         : { verifier: "boat", name: "slot", id: "boat", size: "large", image: "image" },
       executor: { host: machine ? "machine:peach-box" : "boat:slot", run: (request) => runBoundedProcess({ ...request, cwd: inCopy(request.cwd) }) },
       tree: "tree", usage: null,
-      async finish() { const mutated = await readFile(join(copy, "mutate"), "utf8").then((value) => value === "changed by machine gate", () => false); return { tree: mutated ? null : "tree", trackedChanges: mutated ? 1 : 0, usage: null }; },
+      async finish() { const mutated = await readFile(join(copy, "mutate"), "utf8").then((value) => value === "changed by machine gate", () => false); return { tree: mutated ? null : "tree", trackedChanges: mutated ? 1 : 0, ...mutated ? { changedPaths: ["mutate"] } : {}, usage: null }; },
       async close() { await rm(copy, { recursive: true, force: true }); if (machine) { occupied = false; if (closeFailure) throw new Error("Remote executor unavailable (machine peach-box): cleanup unconfirmed"); } },
     };
   };

@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { runBoundedProcess, type BoundedProcessRequest, type BoundedProcessResult } from "../infra/bounded-process.ts";
-import { cleanExclusions, collectRemoteReports, frozenInstall, loopbackPort, receiveBuildCommit, receiveCandidate, remoteCommand, remoteFiles, shellWord, sshFailed, worktreeTree, type RemoteRun } from "./remote-attempt.ts";
+import { cleanExclusions, collectRemoteReports, frozenInstall, loopbackPort, receiveBuildCommit, receiveCandidate, remoteCommand, remoteFiles, readWorktreeComparison, shellWord, sshFailed, worktreeComparison, worktreeTree, type RemoteRun } from "./remote-attempt.ts";
 import { TEST_REPORT_DIR_ENV } from "./test-reports.ts";
 import { poolName } from "./boat-verifier.ts";
 import type { GateMachineConfig, LeaseBuildMachine, MachineVerification, RemoteAttempt, RemoteMachine } from "./runner-types.ts";
@@ -384,14 +384,13 @@ ${memoryReading}`, `slipjay-setup-${id}`), signal, undefined, 900_000));
             },
           },
           async finish() {
-            const lines = (await control(scoped(`cd ${shellWord(repo)}\n${worktreeTree(tree, `${root}/tree-index`)}\n${memoryReading}`, `slipjay-finish-${id}`))).split("\n");
-            const after = lines[0] ?? "";
-            const now = parseMemory(lines.findLast((entry) => entry.startsWith("memory "))?.slice("memory ".length) ?? "");
+            const output = await control(scoped(`cd ${shellWord(repo)}\n${worktreeComparison(tree, `${root}/tree-index`)}\n${memoryReading}`, `slipjay-finish-${id}`));
+            const now = parseMemory(output.split("\n").findLast((entry) => entry.startsWith("memory "))?.slice("memory ".length) ?? "");
             // The attempt's slice is its own (named by the attempt) and outlives each scope, so its counter is the whole
             // attempt's CPU time, its preparation and install included.
             const cpuMs = now?.cpuUsec !== undefined ? Math.round(now.cpuUsec / 1000) : undefined;
             const memory = now && killsBefore !== undefined ? { peakBytes: now.peakBytes, oomKills: Math.max(0, now.limitKills - killsBefore), ...cpuMs === undefined ? {} : { cpuMs } } : undefined;
-            return { tree: after === tree ? tree : null, trackedChanges: after === tree ? 0 : 1, usage: null, ...memory ? { memory } : {} };
+            return { ...readWorktreeComparison(tree, output), usage: null, ...memory ? { memory } : {} };
           },
           close,
         };

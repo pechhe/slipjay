@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "vite-plus/test";
 import { DIAGNOSTIC_STREAM_BYTES, summarizeVerificationFailure, verificationDiagnosticCollector } from "../../src/lib/infra/verification-failure.ts";
 
+import { parseFailureOutput } from "../../src/lib/runner/failure-classification.ts";
+
 const section = (summary: string, heading: string) => {
   const lines = summary.split("\n");
   const start = lines.findIndex((line) => line.startsWith(heading));
@@ -10,6 +12,32 @@ const section = (summary: string, heading: string) => {
   const end = lines.findIndex((line, index) => index > start && !line.startsWith("  "));
   return lines.slice(start + 1, end < 0 ? undefined : end).map((line) => line.trim());
 };
+
+test("diagnostic capture retains a pytest node and an explicit optimizer guard error across noise", () => {
+  const file = "tests/test_materialization_fixtures.py";
+  const names = ["test_materialization_stage_fixtures_are_current[customer [draft] - mode 1]", "test_materialization_stage_fixtures_are_current[customer [draft] - mode 2]"];
+  const identities = names.map((name) => `${file} > ${name}`);
+  const pytest = names.map((name) => `FAILED ${file}::${name} - AssertionError: fixture changed`).join("\n");
+  for (const output of [pytest, `Landing failure summary:\n${identities.map((test) => `FAIL ${test}`).join("\n")}`]) {
+    const failure = parseFailureOutput(output);
+    assert.equal(failure.testBodyRan, true);
+    assert.deepEqual(failure.failingTests, identities);
+  }
+  const cause = "optimizer compatibility: Error: Cannot resolve release baseline commit (tried origin/master, master)";
+  for (const [diagnostic, expected] of [
+    [pytest, identities[0]!],
+    [`Landing failure summary:\nFailure cause: ${cause}`, cause],
+  ] as const) {
+    const collector = verificationDiagnosticCollector();
+    const noise = "progress only\n".repeat(1500);
+    collector.add(Buffer.from(`${noise}${diagnostic}\n${noise}`));
+    const { output } = collector.finish();
+    const summary = summarizeVerificationFailure({ code: 1, stderr: output });
+    assert.ok(summary.includes(expected), summary);
+    if (diagnostic === pytest) assert.deepEqual(section(summary, "Failing tests"), identities);
+    else assert.deepEqual(section(summary, "Failing tests"), []);
+  }
+});
 
 test("a Vitest failure names the failing test and its first error despite trailing fixture noise", () => {
   const noise = Array.from({ length: 80 }, (_, index) => `Working copy  (@) now at: vusruknq ${index} Issue #830`);
