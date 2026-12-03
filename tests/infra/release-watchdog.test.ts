@@ -157,6 +157,17 @@ test("red_batch_stalled is not due one millisecond before 20 minutes", () => {
   assert.deepEqual(scan(batch("red", 20, "red"), { nowMs: now - 1 }).keys, []);
 });
 
+test("a red whose culprits are all routed waits two hours before red_batch_stalled; an unrouted one does not", () => {
+  const routed = (ago: number) => headBatch("red", ago, "red", { culprits: [{ commitId: "c1" }] });
+  assert.deepEqual(scan(routed(119)).keys, []);
+  fresh();
+  assert.deepEqual(scan(routed(120)).keys, ["red_batch_stalled"]);
+  fresh();
+  assert.deepEqual(scan([...routed(25), unrouted("red", 24, "c1")]).keys, ["unrouted_red_culprit:c1", "red_batch_stalled"]);
+  fresh();
+  assert.deepEqual(scan(headBatch("red", 25, "red", { culprits: [] })).keys, ["red_batch_stalled"]);
+});
+
 test("latest failed release alerts until a success is recorded later in ledger order", () => {
   const result = scan([
     submit("successful", 30, "release"), submit("failed", 20, "release"),

@@ -13,7 +13,7 @@ type LedgerRow = { seq: number; operation_id: string; at: string; type: string; 
 type Fact = { seq: number; at: number };
 type Stage = Fact & { name: string };
 type Verdict = Fact & { type: string; reason?: string };
-type Batch = Fact & { outcome: string; verified?: boolean; head?: string; shorterCandidate?: string | null };
+type Batch = Fact & { outcome: string; verified?: boolean; head?: string; shorterCandidate?: string | null; culprits?: number };
 type Operation = {
   id: string; kind: string; environment?: string; stage?: Stage; verdict?: Verdict;
   batch?: Batch; automatic?: boolean; unassociated: string[];
@@ -64,7 +64,10 @@ export function evaluateReleaseHealth(input: HealthInput, nowMs: number): Alert[
       alerts.push({ key: `unrouted_red_culprit:${shortCommit}`, cooldownMs: 24 * hour, operationId: latest.id });
     const firstNonRed = headCompleted.findIndex(({ outcome }) => outcome !== "red");
     const firstRed = firstNonRed < 0 ? headCompleted.at(-1)! : headCompleted[firstNonRed - 1]!;
-    if (nowMs - firstRed.at >= 20 * minute)
+    // A red whose every culprit is routed to Forge already has an owner: wake an agent only if it stays red for two
+    // hours. A red with no culprit, or an unrouted one, still wakes after 20 minutes.
+    const owned = (latest.culprits ?? 0) > 0 && latest.unassociated.length === 0;
+    if (nowMs - firstRed.at >= (owned ? 2 * hour : 20 * minute))
       alerts.push({ key: "red_batch_stalled", cooldownMs: 2 * hour, operationId: latest.id });
   }
   const recent = completed.slice(0, 2);
@@ -114,8 +117,9 @@ async function readOperations(path: string, repo: string): Promise<Operation[]> 
       if (type === "stage") operation.stage = { ...fact, name: (JSON.parse(data) as { stage: string }).stage };
       else if (type === "yielded") delete operation.stage;
       else if (type === "batch_outcome") {
-        const { outcome, verified, head, shorterCandidate } = JSON.parse(data) as Omit<Batch, "at" | "seq">;
-        operation.batch = { ...fact, outcome, verified, head, shorterCandidate };
+        const { outcome, verified, head, shorterCandidate, culprits } = JSON.parse(data) as Omit<Batch, "at" | "seq" | "culprits">
+          & { culprits?: unknown };
+        operation.batch = { ...fact, outcome, verified, head, shorterCandidate, culprits: Array.isArray(culprits) ? culprits.length : 0 };
         operation.unassociated = [];
       } else if (type === "batch_unrouted") {
         const { reason, commitId } = JSON.parse(data) as { reason: string; commitId: string };
