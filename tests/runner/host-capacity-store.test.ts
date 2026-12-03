@@ -7,9 +7,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "vite-plus/test";
 import { openCapacityStore } from "../../src/lib/runner/host-capacity-store.ts";
-import { requireCappedPreview, stopYieldedPreview } from "../../src/lib/runner/host-capacity-command.ts";
+import { forecastLightGateRoom, requireCappedPreview, stopYieldedPreview } from "../../src/lib/runner/host-capacity-command.ts";
 import { capacityOwnerState, currentCapacityOwner, defaultCapacityProfiles, defaultCapacityTypical, processStart, readCapacityObservation, readCapacityPolicy, residentBytes } from "../../src/lib/runner/host-capacity-local.ts";
-import { decideCapacity, type CapacityClass, type CapacityPolicy, type CapacityRequest } from "../../src/lib/runner/host-capacity.ts";
+import { reclaimLightGate } from "../../src/lib/runner/light-gate-capacity.ts";
+import { decideCapacity, planLandingRoom, type CapacityClass, type CapacityPolicy, type CapacityRequest } from "../../src/lib/runner/host-capacity.ts";
 
 const policy: CapacityPolicy = {
   mode: "enforce", reserveBytes: 8, agingMs: 10, maxWaitMs: 1000, maxMemoryFullAvg10: 5, takeRoomAfterMs: 300_000,
@@ -44,6 +45,81 @@ test("separate callers cannot both spend the final commitment, and replays prese
     assert.throws(() => first.poll({ ...request("one", "image"), bytes: 5 }, policy, observe, 2), /different owner or commitment/);
     assert.equal(first.requests().filter((item) => item.admittedAt !== null).length, 3);
   } finally { first.close(); second.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test.each([false, true])("light reclaim re-reads host memory without evicting a preview (delayed: %s)", (delayed) => {
+  const root = fixture();
+  const store = openCapacityStore(join(root, "ledger.sqlite"));
+  const g = 1024 ** 3;
+  const limits = { ...policy, reserveBytes: 8 * g,
+    profiles: { ...policy.profiles, landing: 24 * g, agent: 32 * g, preview: 4 * g },
+    typical: { ...policy.typical, landing: 24 * g, agent: 32 * g, preview: 4 * g } };
+  const ordinary = { ...request("gate"), queuedAt: 3, bytes: 24 * g };
+  let available = 72 * g;
+  const read = (requests: readonly CapacityRequest[]) => ({ ...observe(requests), giveWay: { preview: 0 }, reading: {
+    ...observe(requests).reading, totalBytes: 128 * g, availableBytes: available, currentBytes: { preview: 4 * g, agent: 0 }, peakBytes: { preview: 4 * g, agent: 0 },
+  } });
+  const id = "e".repeat(32);
+  let resident: number | null = 4 * g;
+  let empty = false;
+  const reclaim = () => reclaimLightGate(root, "op_gate", {
+    uid: 1000, waitMs: 0, empty: () => empty, resident: () => resident,
+    kill: () => { empty = true; if (!delayed) { resident = 0; available = 64 * g; } },
+  });
+  try {
+    store.poll({ ...request("agent", "agent"), bytes: 32 * g }, limits, read, 1);
+    store.poll({ ...request("preview", "preview"), bytes: 4 * g,
+      cgroup: "/user.slice/user-1001.slice/user@1001.service/preview.slice/preview-gen-preview.slice" }, limits, read, 2);
+    assert.equal(forecastLightGateRoom(limits, store.requests(), read([]).reading, 3), true, "64 GiB remains after the full 8 GiB light bound");
+    available = 64 * g;
+    assert.equal(forecastLightGateRoom(limits, store.requests(), read([]).reading, 3), false, "64 GiB fits ordinary only, not a new light borrower");
+    available = 60 * g;
+    const requests = [...store.requests(), ordinary];
+    const observed = read(requests);
+    assert.equal(decideCapacity(limits, requests, "gate", observed.reading, 3).admitted, false);
+    assert.deepEqual(planLandingRoom(limits, requests, "gate", observed.reading, 3, observed.giveWay).map((item) => item.id), ["preview"]);
+    mkdirSync(join(root, "holder")); mkdirSync(join(root, id));
+    writeFileSync(join(root, "holder/id"), id);
+    const first = store.poll(ordinary, limits, read, 3, reclaim);
+    assert.equal(first.outcome, delayed ? "waiting" : "admitted");
+    assert.deepEqual(store.yields(0), []);
+    if (delayed) {
+      rmSync(join(root, "holder"), { recursive: true });
+      rmSync(join(root, id), { recursive: true });
+      assert.equal(store.poll(ordinary, limits, read, 4, reclaim).outcome, "waiting", "charges outlive the holder");
+      assert.deepEqual(store.yields(0), []);
+      resident = null;
+      assert.equal(store.poll(ordinary, limits, read, 5, reclaim).outcome, "waiting", "unknown memory is not released memory");
+      assert.deepEqual(store.yields(0), []);
+      resident = 0;
+      available = 64 * g;
+      assert.equal(store.poll(ordinary, limits, read, 6, reclaim).outcome, "admitted");
+    }
+    assert.deepEqual(store.yields(0), []);
+    const wait = store.waits(0).find((entry) => entry.job === "gate");
+    assert.equal(wait?.outcome, "admitted");
+    assert.equal(wait?.endedAt, delayed ? 6 : wait?.queuedAt);
+    assert.ok(!store.requests().some((r) => /light/.test(r.id)), "no light capacity request was registered");
+  } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("reclaim fences an exact light holder before killing and retains the first cause", () => {
+  const root = fixture();
+  const id = "e".repeat(32);
+  const marker = join(root, id, "preempted");
+  try {
+    assert.equal(reclaimLightGate(root, "op_first", { uid: 1000, resident: () => 0 }), false);
+    mkdirSync(join(root, "holder")); mkdirSync(join(root, id));
+    writeFileSync(join(root, "holder/id"), id);
+    let stopped = false;
+    assert.equal(reclaimLightGate(root, "op_first", { uid: 1000, waitMs: 0, empty: () => stopped, kill: (path) => {
+      assert.equal(readFileSync(marker, "utf8").trim(), "op_first");
+      assert.equal(path, `/user.slice/user-1000.slice/user@1000.service/slipjaylight.slice/slipjaylight-${id}.slice`);
+      stopped = true;
+    } }), true);
+    assert.equal(reclaimLightGate(root, "op_second", { uid: 1000, empty: () => true }), true);
+    assert.equal(readFileSync(marker, "utf8").trim(), "op_first");
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("unknown ownership retains claims across restart and switching to shadow", () => {

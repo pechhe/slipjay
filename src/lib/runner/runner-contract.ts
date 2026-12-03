@@ -39,6 +39,15 @@ export const candidateBookmark = (changeId: string): string => `slipjay/changes/
  */
 export const KILLABLE_STAGES: readonly RunnerStage[] = ["fetching", "rebasing", "installing", "screening", "verifying", "waiting-for-budget", "waiting-for-predecessor", "resetting"];
 
+/** A verifier relinquished a light attempt before it could give evidence about the source. */
+export class LightGatePreempted extends Error {
+  readonly by: string;
+  constructor(by: string) {
+    super(`light gate yielded host memory to ordinary landing ${by}`);
+    this.by = by;
+  }
+}
+
 /** The reason a killed operation carries; it is never reported as a pass. */
 export const OWNER_KILL_REASON = "killed by the owner, not run to completion";
 

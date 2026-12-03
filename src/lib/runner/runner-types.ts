@@ -166,7 +166,9 @@ export type OperationEvent =
   | { type: "screen_admitted"; attempt: number }
   | { type: "attempt_started"; attempt: number; source: string; checkout: string }
   | { type: "attempt_prepared"; attempt: number; source: string; base: string; candidate: string; predecessor?: { operationId: string; attempt: number; candidate: string }; overlap: boolean; checkout: string }
-  | { type: "attempt_invalidated"; attempt: number; reason: string }
+  | { type: "light_admitted"; attempt: number; behind: string; base: string; candidate: string }
+  | { type: "light_preempted"; attempt: number; by: string }
+  | { type: "attempt_invalidated"; attempt: number; reason: string; cause?: { kind: "landing"; operationId: string } | { kind: "integration_tip" | "own_attempt" } }
   | { type: "publication_intent"; attempt: number; base: string; candidate: string }
   | { type: "client_operation"; repo: string; workspace: string; machine: string }
   | { type: "identity"; ticket?: number; spec?: number; submitterKind: "person" | "agent" | "unknown"; submitterId: string; harness?: string; sessionId?: string; workspace: string; machine: string }
@@ -700,6 +702,8 @@ export interface RemoteVerification {
   open(input: { repo: string; slot: number; pool?: string; screening?: boolean; retrying?: boolean; checkout: string; base: string; candidate: string; integrationBranch: string;
     /** Runner-provided services a fixed place must connect before any gate command starts. */
     environment?: NodeJS.ProcessEnv; signal: AbortSignal;
+    /** Ordinary landing whose machine admission may reclaim a light screen. */
+    landingOperation?: string;
     /** The nightly audit, which shares the release-check place: it asks the host for memory as an audit, not as a release check. */
     audit?: boolean;
     /** Admission progress before verification commands, separate from their timeouts. */
@@ -788,6 +792,8 @@ export type GateMachineConfig = { ssh: string; root: string; account: string;
    * ranks with the gates, and on the pool's boat VMs only while the place is down.
    */
   checkPlace?: string;
+  /** A separately bounded, opportunistic gate checkout, outside the ordinary places. */
+  lightPlace?: boolean;
   /** The build machine pool (a deployment's `machine`) this machine builds for, before boat. See `machineBuildLease`. */
   buildPool?: string };
 export interface MachineVerification extends RemoteVerification {

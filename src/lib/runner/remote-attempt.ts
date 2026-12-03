@@ -64,7 +64,7 @@ export const shellWord = (value: string): string => `'${value.replaceAll("'", `'
  * The remote script for `request`: in the checkout path, under a scope `close` can stop, with the command's own
  * environment and the VM's PATH and HOME. TMPDIR and the test-report directory exist before it starts.
  */
-export function remoteCommand(request: Pick<BoundedProcessRequest, "executable" | "args" | "cwd" | "env">, unit: string, machine?: { home: string; account: string; slice: string }): string {
+export function remoteCommand(request: Pick<BoundedProcessRequest, "executable" | "args" | "cwd" | "env">, unit: string, machine?: { home: string; account: string; slice: string; revocationFile?: string }): string {
   const env = Object.entries(request.env ?? {}).filter(([key, value]) => value !== undefined && !HOST_ONLY.has(key)) as [string, string][];
   const directories = [request.env?.TMPDIR, request.env?.[TEST_REPORT_DIR_ENV]].filter((value): value is string => Boolean(value));
   return [
@@ -75,6 +75,8 @@ export function remoteCommand(request: Pick<BoundedProcessRequest, "executable" 
     ["exec systemd-run --user --scope --quiet --collect", `--unit=${shellWord(unit)}`, ...machine ? [`--slice=${shellWord(machine.slice)}`] : [], "env -i",
       ...[["HOME", machine?.home ?? USER_HOME], ["USER", machine?.account ?? "user"], ["PATH", machine ? `${machine.home}/.bun/bin:/usr/local/bin:/usr/bin:/bin` : REMOTE_PATH], ...env, ...machine ? [[SYSTEMD_SLICE_ENV, machine.slice]] : []].map(([key, value]) => shellWord(`${key}=${value}`)),
       ...machine ? ['XDG_RUNTIME_DIR="$runtime"', '${bus:+DBUS_SESSION_BUS_ADDRESS="$bus"}'] : [],
+      // Check *inside* the scope: a launch racing the cgroup kill must not start after revocation.
+      ...machine?.revocationFile ? ["bash -c", shellWord('test ! -e "$1" || exit 75; shift; exec "$@"'), "bash", shellWord(machine.revocationFile)] : [],
       shellWord(request.executable), ...request.args.map(shellWord)].join(" "),
   ].join(" && ");
 }

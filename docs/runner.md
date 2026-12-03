@@ -794,7 +794,7 @@ the integration target, run post-integration steps or deploy.
 
 At most `N` screens can execute at once. A settled screen waiting for a predecessor
 frees execution capacity but keeps its own checkout slot until its turn ends.
-With multiple lanes, up to `2 × N` screens can retain slots; a single lane stays serial.
+With multiple lanes, up to `2 × N` screens can retain slots. A single lane stays serial unless the light place below is enabled.
 
 A screen behind a prefix publishes only after that prefix has. If the prefix does not publish
 (its gate fails, it is killed, superseded or rebuilt), the screen behind it is stopped, returns
@@ -825,6 +825,51 @@ Superseded or cancelled screens lose publication authority and stop their own
 commands. Events, outcomes and `slipjay metrics` name the gate's `screening` stage
 and record its duration separately from a later authoritative `verifying` stage.
 
+
+### Light landings
+
+On a machine with `lightPlace: true`, a repository with `screeningLanes: 1` can
+opt in via `"lightLandingPaths": ["docs/"]` in `slipjay.json`. Names are literal
+repository-relative file paths or directory prefixes ending in `/`, not globs.
+Declare only paths for which the complete required gate is light; SlipJay never
+skips, shortens or reorders any of its commands. Every changed path in the exact
+prepared candidate must match the **integration tip's** declaration. Both sides
+of renames count. `slipjay.json` and migration trigger and artifact paths can
+never match. A declaration cannot apply to the candidate that introduces it.
+
+One light screen per repository can be running or waiting to publish, and one
+uses the dedicated place on a machine at a time. It can pass queued ordinary
+landings, but only by screening on the prepared candidate of a running ordinary
+screen, never on the bare tip. It publishes after that ordinary screen, reusing
+its own gate only on that exact base. It waits its ordinary turn when there is no
+compatible running screen (including a passed screen held at publication), the
+prefix changes migration paths or policy, the rebase conflicts, the landing has
+`--while-paused`, or the dedicated place is unavailable. If the prefix fails, the
+light landing returns to the ordinary queue without resubmission. Ordinary work
+never prepares on an in-flight light screen; it waits for that screen to settle.
+
+The place uses `light/` under the configured gate root and a separate user
+`slipjaylight.slice` (8 GiB `MemoryMax`, no swap, `CPUWeight=10`). The gate host
+must run a SlipJay client with `host-budget light-room` and host capacity in
+`enforce` mode. A fresh forecast must leave enough room for an ordinary gate
+after allowing for the light slice's full bound. Light screens never enter an
+ordinary place queue, acquire a `landing` reservation, update the ordinary memory
+forecast or request preview eviction. If an ordinary gate on that host would
+otherwise wait, its admission fences and kills the exact light slice, then reads
+real memory again within the same poll, before recording a wait or stopping any
+preview. Linux may take longer than the bounded teardown attempt to release the
+killed processes' pages. If the gate still cannot fit, preview eviction stays
+fenced while the light holder exists or the light parent slice still carries
+unreclaimable memory, even after the child cgroup empties. Admission can retry
+within its existing wait bounds and never counts unreleased memory as free. A
+preemption, a failure to establish the bounds or a light-slice memory kill
+returns the light change to the ordinary lane. Shared-host timing is still
+measured after activation.
+
+The runner ledger records `light_admitted` with its exact candidate, base and
+predecessor, and `light_preempted` with the reclaiming operation.
+`attempt_invalidated.cause` distinguishes the responsible landing from a changed
+integration tip or the attempt's own outcome.
 
 ## Completion-aware host capacity (SJ-241)
 

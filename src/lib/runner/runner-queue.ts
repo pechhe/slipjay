@@ -27,7 +27,7 @@ import { EXECUTION_POLICY_PATH, readPolicyTextAtCommit, parseExecutionPolicy } f
 import { settingsLanding } from "../policy/policy-settings.ts";
 import { verificationEvidence } from "../policy/verification-policy.ts";
 import { describeSchedule, nextPromotionAt } from "../policy/promotion-schedule.ts";
-import { admissionLane, admits, AUDIT_INTERRUPTED_REASON, awaitingReplacement, isLandingSubmission, KILLABLE_STAGES, OWNER_KILL_REASON, RUNNER_CONTROL_ID, RUNNER_DEFAULT_SHORT_LANDING_SECONDS, RUNNER_DEFAULT_WORKERS, RUNNER_DEFAULT_DEPLOY_WORKERS, repositoryKey, repositoryLane, RUNNER_JJ_DEFAULTS, recordOf, servedCommit, servedDeploy } from "./runner-contract.ts";
+import { admissionLane, admits, AUDIT_INTERRUPTED_REASON, awaitingReplacement, isLandingSubmission, KILLABLE_STAGES, LightGatePreempted, OWNER_KILL_REASON, RUNNER_CONTROL_ID, RUNNER_DEFAULT_SHORT_LANDING_SECONDS, RUNNER_DEFAULT_WORKERS, RUNNER_DEFAULT_DEPLOY_WORKERS, repositoryKey, repositoryLane, RUNNER_JJ_DEFAULTS, recordOf, servedCommit, servedDeploy } from "./runner-contract.ts";
 import { label, newOperationId } from "./runner-log.ts";
 import type { OperationLogOptions } from "./runner-log.ts";
 import { parseFailureOutput } from "./failure-classification.ts";
@@ -40,6 +40,7 @@ import { redactMigrationOutput } from "../landing/migration-command-evidence.ts"
 import type { BoundedProcessRequest, BoundedProcessResult } from "../infra/bounded-process.ts";
 import { machinePlaceHolds } from "./machine-place-holds.ts";
 import { awaitHostBudget, stampHostStart, type HostBudgetClass, type HostShell } from "./host-budget.ts";
+import { blocksLightScreen, exactGatePaths, lightLandingCandidate } from "./light-landing.ts";
 import type { QueueCapabilities } from "./runner-queue-capabilities.ts";
 import type { BatchOrchestrator } from "./queue-batch-orchestrator.ts";
 import type { AuditOperation, CompletedRelease, DeployOperation, DeployRecord, Executor, KillOutcome, LeaseBuildMachine, MachineVerification, PromotionFacts, PromotionHold, LandingOperation, Operation, OperationEvent, OperationLog, PrioritizeOptions, PrioritizeOutcome, RemoteAttempt, RemoteOpenFailure, RemoteVerification, GatePlacement, RunnerConfig, RuntimeIdentity, RunnerHealth, RunnerStage, ReleaseAlertDetails, ReleaseAlertPayload, ReleaseOperation, RecoveryOperation, ResetOperation, RunPurpose, VerificationOperation, VerificationResponse } from "./runner-types.ts";
@@ -121,6 +122,7 @@ class OwnerKill extends Error {
 
 /** A verified attempt lost its authoritative remote parent before integration. */
 class PrefixInvalidated extends Error {}
+class LightDeferred extends Error {}
 
 /** A pause during remote admission returns the untouched landing to its queue. */
 class BoatPaused extends Error {}
@@ -182,6 +184,7 @@ export function createRunnerQueue(input: {
   machineVerifications?: Record<string, import("./runner-types.ts").MachineVerification | readonly import("./runner-types.ts").MachineVerification[]>;
   /** The release-check places by the boat pool each serves (SJ-202), for embedded runners and tests; absent, built from `checkPlace`. */
   machineCheckVerifications?: Record<string, import("./runner-types.ts").MachineVerification>;
+  machineLightVerifications?: Record<string, MachineVerification>;
   /** Stands in for the machines `config.machines` names as a `buildPool`, by pool. */
   machineBuilds?: Record<string, { machine: string; lease: LeaseBuildMachine }>;
   /** First availability probe after a boat outage; doubles up to one minute. */
@@ -305,6 +308,9 @@ export function createRunnerQueue(input: {
   type PrefixTurn = { operation: LandingOperation; slot: number; attempt: number; prepared: ReturnType<typeof deferred<PreparedPrefix | null>>;
     completed: ReturnType<typeof deferred<boolean>>; invalidation: AbortController; predecessor?: PrefixTurn; remoteRebuilt?: boolean; screenSlot?: number;
     overlap?: boolean;
+    light?: boolean;
+    lightInterruptedBy?: string;
+    allowsLight?: boolean;
     /** The exact base this attempt prepared on, once prepared. */
     base?: string;
     /** The landing whose publication moved the tip past this screen's base, ending this attempt now. */
@@ -313,6 +319,7 @@ export function createRunnerQueue(input: {
   const prefixes = new Map<string, PrefixTurn[]>();
   const screens = new Map<string, PrefixTurn>();
   let screenPassOrder = 0;
+  const lastScreenPublication = new Map<string, { operationId: string; commitId: string }>();
   /** Named places are shared by every repository that names the same machine. */
   const machinePlaces: Record<string, readonly MachineVerification[]> = input.machineVerifications
     ? Object.fromEntries(Object.entries(input.machineVerifications).map(([name, places]) => [name, Array.isArray(places) ? places : [places]]))
@@ -323,6 +330,17 @@ export function createRunnerQueue(input: {
       }))
       : {};
   const machineGates = machinePlaceHolds();
+  // These places and their cleanup never enter the ordinary machine-place queue.
+  const lightPlaces: Record<string, MachineVerification> = input.machineLightVerifications
+    ?? Object.fromEntries(Object.entries(config.machines ?? {}).flatMap(([name, entry]) => {
+      if (!entry.lightPlace) return [];
+      const verifiers = need("verifiers");
+      return [[name, verifiers.machineVerification(name, entry, { scratch: join(home, "scratch"),
+        connections: verifiers.machineConnections(home, name, "light"), light: true })]];
+    }));
+  const lightRefused = new Set<string>();
+  const lightMachine = (repo: string) => configuredRepository(config, repo)?.gateMachine ?? "";
+  const lightInFlight = (machine: string) => [...screens.values()].some((turn) => turn.light && lightMachine(turn.operation.repo) === machine);
   /**
    * The release-check places (SJ-202), by the boat pool each serves, with the machine it is on: gates never use one, and
    * one release check or audit holds it at a time.
@@ -353,8 +371,11 @@ export function createRunnerQueue(input: {
     if (last?.type === "machine_place" && last.state === "down") append(RUNNER_CONTROL_ID, { type: "machine_place", name, state: "up", reason: "recovered" });
   };
   // Quarantine recovery is independent of admission: a boat hold must not prevent a machine reopening.
-  const machineRecovery = Object.keys(machinePlaces).length || Object.keys(machineChecks).length ? setInterval(() => {
+  const machineRecovery = Object.keys(machinePlaces).length || Object.keys(machineChecks).length || Object.keys(lightPlaces).length ? setInterval(() => {
     if (closed || draining || heldStart) return;
+    for (const [name, place] of Object.entries(lightPlaces)) {
+      if (!lightInFlight(name) && !place.available()) void place.recover?.([]).then(wakeMain).catch(() => undefined);
+    }
     for (const [name, places] of Object.entries(machinePlaces)) places.forEach((place, index) => {
       if (!machineGates.holds(name, index) && !place.available())
         void place.recover?.([]).then(() => { if (place.available()) { machinePlaceUp(name); wakeMain(); } }).catch(() => undefined);
@@ -437,6 +458,7 @@ export function createRunnerQueue(input: {
    * lane cannot keep restarting a slow screen.
    */
   function restartOvertakenScreens(repo: string, publishedBy: string, tip: string): void {
+    lastScreenPublication.set(repo, { operationId: publishedBy, commitId: tip });
     for (const turn of screens.values()) {
       if (turn.operation.repo !== repo || turn.operation.id === publishedBy || turn.predecessor || overtakenOnce.has(turn.operation.id)
         || turn.invalidation.signal.aborted || !turn.base || turn.base === tip
@@ -1133,6 +1155,11 @@ export function createRunnerQueue(input: {
     const open = log.openOperations();
     const eligible = (operation: Operation) => !paused || (operation.kind === "landing" && operation.prioritized?.whilePaused === true);
     if (paused && !open.some(eligible)) return;
+    if (paused) for (const turn of screens.values()) {
+      if (!turn.light || turn.screen?.phase === "authoritative") continue;
+      const exempt = open.find((entry) => entry.repo === turn.operation.repo && eligible(entry));
+      if (exempt) { turn.lightInterruptedBy = exempt.id; turn.invalidation.abort(); }
+    }
     if (!paused) for (const repo of boatHolds.keys()) probeBoat(repo);
     // Completed screens compete in completion order; a slow screen owns no queue position.
     for (const turn of [...screens.values()].filter((turn) => turn.screen?.phase === "passed")
@@ -1165,17 +1192,25 @@ export function createRunnerQueue(input: {
       if (screenCount && operation.kind === "landing" && runnable(operation, open)
         && !admitted.has(operation.id) && !screens.has(operation.id) && !heldForBoat(operation.repo)) {
         const occupied = [...screens.values()].filter((turn) => turn.operation.repo === operation.repo);
+        // Ordinary work never speculates on a light candidate. Let it settle (including failure) first.
+        if (occupied.some((turn) => turn.light)) continue;
+        if (!admits(false, places(), workers, shortPlace) || screeningFence(operation, open)) continue;
         // Remote screens release the runner worker before running their gate, not their screening capacity.
         const active = occupied.filter((turn) => admitted.has(turn.operation.id) || turn.screen?.phase === "screening");
         const maxOccupied = screenCount > 1 ? screenCount * 2 : screenCount;
-        if (!admits(false, places(), workers, shortPlace) || active.length >= screenCount
-          || occupied.length >= maxOccupied || screeningFence(operation, open)) continue;
-        // A settled screen still owns its checkout and retained artifact until the turn ends.
-        const slot = Array.from({ length: maxOccupied }, (_, i) => i).find((i) => !occupied.some((turn) => turn.screenSlot === i))!;
-        const previous = log.events({ operationId: operation.id }).flatMap(({ event }) => event.type === "attempt_started" ? [event.attempt] : []);
         // An exempt screen must not depend on a speculative predecessor that cannot publish during the pause.
         const predecessor = paused ? undefined : predictedPrefix(operation.repo, operation);
+        const ordinaryPlace = active.length < screenCount && occupied.length < maxOccupied;
+        const machine = lightMachine(operation.repo);
+        const light = !ordinaryPlace && screenCount === 1 && !paused && !operation.prioritized?.whilePaused
+          && predecessor?.screen?.phase === "screening" && predecessor.overlap === true && predecessor.allowsLight
+          && !lightRefused.has(operation.id) && lightPlaces[machine]?.available() && !lightInFlight(machine);
+        if (!ordinaryPlace && !light) continue;
+        // The extra slot is outside the ordinary screening width and has its own checkout.
+        const slot = light ? maxOccupied : Array.from({ length: maxOccupied }, (_, i) => i).find((i) => !occupied.some((turn) => turn.screenSlot === i))!;
+        const previous = log.events({ operationId: operation.id }).flatMap(({ event }) => event.type === "attempt_started" ? [event.attempt] : []);
         const turn: PrefixTurn = { operation, slot: 0, screenSlot: slot, attempt: Math.max(0, ...previous) + 1,
+          ...(light ? { light: true } : {}),
           prepared: deferred(), completed: deferred(), invalidation: new AbortController(), screen: { phase: "preparing", ready: deferred() },
           ...predecessor ? { predecessor } : {} };
         screens.set(operation.id, turn);
@@ -1184,7 +1219,7 @@ export function createRunnerQueue(input: {
         const pending = processOperation(operation, turn).finally(() => {
           turn.prepared.resolve(null); turn.completed.resolve(log.operation(operation.id)?.status === "landed");
           screens.delete(operation.id);
-          if (log.operation(operation.id)?.status !== "queued") { unpredicted.delete(operation.id); overtakenOnce.delete(operation.id); }
+          if (log.operation(operation.id)?.status !== "queued") { unpredicted.delete(operation.id); overtakenOnce.delete(operation.id); lightRefused.delete(operation.id); }
           prefixes.set(operation.repo, (prefixes.get(operation.repo) ?? []).filter((entry) => entry !== turn));
           admitted.delete(operation.id); attempts.delete(pending); wakeMain(); wakeDeploys();
         });
@@ -1311,6 +1346,7 @@ export function createRunnerQueue(input: {
     }) : undefined;
     let verdict: OperationEvent | undefined;
     let retryPrefix = false;
+    let tipMovedBy: string | undefined;
     // The audit policy the audited head declared; null when it declares none, undefined until read.
     let auditPolicy: import("../policy/audit-policy.ts").AuditPolicy | null | undefined;
     const checkout = prefix ? join(home, "verifiers", operation.repo, prefix.screenSlot === undefined ? String(prefix.slot) : `${prefix.screenSlot}-screen`) : checkoutPath(operation);
@@ -1459,6 +1495,27 @@ export function createRunnerQueue(input: {
       if (waited) append(operation.id, { type: "host_budget_waited", placement: placement ?? "host", waitedMs });
       if (waiting) setStage("verifying");
     }
+    async function openLightGate(base: string, candidate: string, integrationBranch: string, signal: AbortSignal): Promise<GateAttempt> {
+      const name = lightMachine(operation.repo);
+      const place = lightPlaces[name];
+      if (!place?.available()) throw new LightDeferred("dedicated light gate place is unavailable");
+      const started = Date.now();
+      const slot = prefix!.screenSlot!;
+      const placement = `machine:${name}` as const;
+      const environment = await buildCheckEnvironment();
+      let attempt: RemoteAttempt;
+      try {
+        attempt = await place.open({ repo: operation.repo, slot, screening: true, checkout, base, candidate, integrationBranch, environment, signal });
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof LightGatePreempted) throw error;
+        throw new LightDeferred(`light place could not start: ${message(error)}`);
+      }
+      append(operation.id, { type: "light_admitted", attempt: prefix!.attempt, behind: prefix!.predecessor!.operation.id, base, candidate });
+      append(operation.id, { type: "remote_verification", phase: "ready", machine: attempt.machine, placement, slot, screening: true,
+        candidate, tree: attempt.tree, setupMs: Date.now() - started, usage: null, ...attempt.steps ? { steps: attempt.steps } : {} });
+      return { attempt, started, placement };
+    }
     const capacityProgress = (placement: GatePlacement) => (line: string, waitedMs: number, finished: boolean) => {
       setStage(finished ? "verifying" : "waiting-for-budget");
       progress(`[verify] ${line}`);
@@ -1510,7 +1567,7 @@ export function createRunnerQueue(input: {
           const slot = screening ? prefix!.screenSlot! : prefix?.slot ?? 0;
           try {
             const attempt = await places[place]!.open({ repo: operation.repo, slot, screening, checkout, base, candidate, integrationBranch, environment: await buildCheckEnvironment(), signal,
-              onCapacityWait: capacityProgress(`machine:${name}`) });
+              ...operation.kind === "landing" ? { landingOperation: operation.id } : {}, onCapacityWait: capacityProgress(`machine:${name}`) });
             const placement = `machine:${name}` as const;
             append(operation.id, { type: "remote_verification", phase: "ready", machine: attempt.machine, placement, slot, ...(screening ? { screening: true } : {}), candidate, tree: attempt.tree, setupMs: Date.now() - started, usage: null, ...attempt.steps ? { steps: attempt.steps } : {} });
             progress(`[verify] gate runs on ${attempt.executor.host}`);
@@ -1599,6 +1656,7 @@ export function createRunnerQueue(input: {
         if (options?.discard) return;
         const { changedPaths, ...after } = await attempt.finish();
         append(operation.id, { type: "remote_verification", phase: "finished", machine: attempt.machine, ...after, machineMs: Date.now() - started });
+        if (after.memory?.oomKills && prefix?.light) throw new LightDeferred("light gate reached its machine memory limit; use an ordinary gate");
         if (after.memory?.oomKills)
           progress(`[verify] ${attempt.executor.host}'s memory limit killed ${after.memory.oomKills} process(es) in this gate (peak ${Math.round(after.memory.peakBytes / 1024 ** 3)} GB): a failing check may be the limit, not the candidate`);
         if (after.tree !== attempt.tree) {
@@ -1763,11 +1821,27 @@ export function createRunnerQueue(input: {
         return;
       }
       await jj(checkout, ["bookmark", "set", branch, "-r", `${branch}@${remote}`, "--allow-backwards"]);
+      const lightPolicy = prefix?.light ? await (async () => {
+        const tip = (await revisionFacts(checkout, branch)).commitId;
+        const raw = await readPolicyTextAtCommit(checkout, tip);
+        return raw === null ? null : parseExecutionPolicy(raw);
+      })() : null;
+      const gatePaths = async (base: string, candidate: string) => exactGatePaths(checkout, base, candidate,
+        { executable: await gitOf(checkout), directory: await jj(checkout, ["--ignore-working-copy", "git", "root"]) }, controller.signal);
+      async function assertLight(base: string, candidate: string): Promise<void> {
+        if (!prefix?.light) return;
+        const current = log.operation(operation.id);
+        if (log.paused() || (current?.kind === "landing" && current.prioritized?.whilePaused))
+          throw new LightDeferred("paused or exempt landing must use its ordinary turn");
+        if (!lightPolicy || !lightLandingCandidate(await gatePaths(base, candidate), lightPolicy))
+          throw new LightDeferred("prepared candidate is not light under the integration tip's policy");
+      }
       let predecessor: PreparedPrefix | null = null;
       if (prefix?.predecessor) {
         progress(`[screen] waiting for ${prefix.predecessor.operation.id} ahead to prepare its candidate`);
         predecessor = await withAuthority(prefix.predecessor.prepared.promise);
         if (!predecessor) throw new Error("Predecessor did not prepare a valid prefix");
+        if (!predecessor.overlap && prefix.light) throw new LightDeferred("predecessor cannot be used as a light prefix");
         if (!predecessor.overlap && prefix.screen) {
           // A migration or policy change publishes a commit no dependent can predict: screen on the tip.
           progress(`[screen] ${predecessor.artifact.operationId} ahead changes migrations or policy; screening on the integration tip instead`);
@@ -1837,6 +1911,7 @@ export function createRunnerQueue(input: {
         runCommand: run,
         adapter: {
           verify: async ({ base, candidate }) => {
+            await assertLight(base, candidate);
             await validateCandidatePolicy(checkout, candidate);
             const { budgets } = candidateContext.configuration;
             append(operation.id, { type: "verification_base", base, candidate, ...(budgets ? { budgets } : {}) });
@@ -1854,8 +1929,9 @@ export function createRunnerQueue(input: {
               return verificationEvidence([], [], settings.checks);
             }
             const abortSignal = AbortSignal.any([controller.signal, ...prefix ? [prefix.invalidation.signal] : []]);
-            const remote = configuredRepository(config, operation.repo)?.verifier
-              ? await openGate(base, candidate, candidateContext.integrationBranch, candidateContext, abortSignal) : undefined;
+            const remote = prefix?.light ? await openLightGate(base, candidate, candidateContext.integrationBranch, abortSignal)
+              : configuredRepository(config, operation.repo)?.verifier
+                ? await openGate(base, candidate, candidateContext.integrationBranch, candidateContext, abortSignal) : undefined;
             if (prefix?.screen && prefix.screen.phase !== "authoritative") {
               prefix.screen.phase = "screening";
               // A screen whose gate runs elsewhere hands back its worker; one in the host place keeps it, so the queue
@@ -1867,7 +1943,7 @@ export function createRunnerQueue(input: {
             }
             const verification = await (async () => {
               try {
-                await waitForHostBudget(remote?.placement, "gate", abortSignal);
+                if (!prefix?.light) await waitForHostBudget(remote?.placement, "gate", abortSignal);
                 return await runRequiredVerification({
                   root: checkout, checks: candidateContext.configuration.requiredLandingVerification,
                   environment, onProgress: progress, run: remote ? (request: BoundedProcessRequest, purpose?: RunPurpose) => run(request, purpose, remote.attempt.executor) : run, abortSignal,
@@ -1894,6 +1970,7 @@ export function createRunnerQueue(input: {
         landingPreview: async () => ({ context: candidateContext, target: await revisionFacts(checkout, prefix || retainedSource ? "@" : operation.commitId) }),
         ensureLandingDescription: async (_cwd, _context, target) => target,
         async prepareCandidateDependencies(cwd, candidate, target, onProgress, runCommand) {
+          if (prefix?.light) await assertLight((await revisionFacts(cwd, candidate.integrationBranch)).commitId, target.commitId);
           const paths = await recordShape(cwd, candidate.integrationBranch, target.commitId, candidate.configuration.migrationFinalization);
           // When the gate runs on a remote verifier, that VM installs the candidate itself and proves its tree unchanged, so
           // this checkout needs dependencies only to generate migrations here. Skipping it saves a frozen install (19 to
@@ -1941,6 +2018,10 @@ export function createRunnerQueue(input: {
         append(operation.id, { type: "attempt_prepared", ...artifact, checkout, overlap,
           ...(predecessor ? { predecessor: { operationId: predecessor.artifact.operationId, attempt: predecessor.artifact.attempt, candidate: predecessor.artifact.candidate } } : {}) });
         prefix!.overlap = overlap;
+        if (overlap && policy.lightLandingPaths?.length && policy.requiredLandingVerification.length && lightPlaces[lightMachine(operation.repo)]) {
+          const exactPaths = await gatePaths(artifact.base, artifact.candidate).catch(() => null);
+          prefix!.allowsLight = Boolean(exactPaths && !blocksLightScreen(exactPaths, policy));
+        }
         prefix!.base = artifact.base;
         prefix!.prepared.resolve({ artifact, checkout, overlap });
         // The screen's own evidence, as opposed to a rebuild that verifies on the authoritative lane.
@@ -1981,7 +2062,11 @@ export function createRunnerQueue(input: {
             await jj(publisher, ["git", "fetch", "--remote", remote!, "--branch", branch]);
             tip = (await revisionFacts(publisher, `${branch}@${remote}`)).commitId;
           }
-          if (tip !== artifact.base) throw new PrefixInvalidated("Remote integration changed; exact-prefix verification is invalidated");
+          if (tip !== artifact.base) {
+            const publication = lastScreenPublication.get(operation.repo);
+            if (publication?.commitId === tip) tipMovedBy = publication.operationId;
+            throw new PrefixInvalidated("Remote integration changed; exact-prefix verification is invalidated");
+          }
           if (retainedSource) await importSubmissionSource(home, operation.repo, operation.id, retainedSource, publisher);
           else await jj(publisher, ["git", "fetch", "--remote", remote!, "--branch", prefix!.operation.bookmark]);
           if ((await revisionFacts(publisher, retainedSource ? operation.commitId : `${prefix!.operation.bookmark}@${remote}`)).commitId !== operation.commitId)
@@ -2021,10 +2106,14 @@ export function createRunnerQueue(input: {
       // again behind what is predicted then. Its result on a prefix that will not land diagnoses nothing.
       let leftPrediction = false;
       const ahead = prefix?.screen && !controller.signal.aborted && !log.operation(operation.id)?.result ? prefix.predecessor : undefined;
-      if (ahead && rebaseConflict && !prefix!.invalidation.signal.aborted) {
+      const preemptedBy = prefix?.light && error instanceof LightGatePreempted ? error.by : undefined;
+      if (preemptedBy) append(operation.id, { type: "light_preempted", attempt: prefix!.attempt, by: preemptedBy });
+      const lightDeferred = prefix?.light && (error instanceof LightDeferred || preemptedBy || rebaseConflict || prefix.lightInterruptedBy);
+      if (lightDeferred) lightRefused.add(operation.id);
+      if (ahead && !lightDeferred && rebaseConflict && !prefix!.invalidation.signal.aborted) {
         unpredicted.add(operation.id);
         leftPrediction = true;
-      } else if (ahead) {
+      } else if (ahead && !lightDeferred) {
         // Any other failure stands only if the prefix it ran behind lands: wait for that, without a worker.
         if (!prefix!.invalidation.signal.aborted) {
           if (prefix!.screen!.phase !== "authoritative") prefix!.screen!.phase = "failed";
@@ -2036,7 +2125,8 @@ export function createRunnerQueue(input: {
         leftPrediction = !controller.signal.aborted && (prefix!.invalidation.signal.aborted || !await ahead.completed.promise);
       }
       const overtaken = prefix?.overtakenBy;
-      retryPrefix = Boolean(prefix && !leftPrediction && !controller.signal.aborted && !pauseBlocks()
+      if (prefix?.light && (leftPrediction || error instanceof PrefixInvalidated)) lightRefused.add(operation.id);
+      retryPrefix = Boolean(prefix && !prefix.light && !leftPrediction && !controller.signal.aborted && !pauseBlocks()
         && !overtaken && (prefix.predecessor && !prefix.screen ? prefix.invalidation.signal.aborted : error instanceof PrefixInvalidated && !prefix.remoteRebuilt));
       // A failed reset after a publication failure must not append a second verdict.
       if (log.operation(operation.id)?.result) progress(message(error));
@@ -2049,6 +2139,7 @@ export function createRunnerQueue(input: {
         verdict = { type: "cancelled", reason };
       }
       else if (controller.signal.aborted) verdict = { type: "cancelled", reason: OWNER_KILL_REASON };
+      else if (lightDeferred || (prefix?.light && error instanceof PrefixInvalidated)) verdict = { type: "yielded", to: "the ordinary screening lane" };
       else if (leftPrediction) {
         progress(`[screen] ${unpredicted.has(operation.id) ? `conflicts with ${ahead!.operation.id} ahead; screening again on the integration tip alone`
           : `${ahead!.operation.id} ahead will not publish as predicted; screening again`}`);
@@ -2082,7 +2173,11 @@ export function createRunnerQueue(input: {
       else verdict = { type: "failed", stage, reason: message(error) };
       if (prefix && verdict?.type !== "landed") {
         const reason = overtaken ? `${overtaken} published past this screen's base ${prefix.base?.slice(0, 12)}, so it could not publish what it verified; screening again on the new tip` : message(error);
-        append(operation.id, { type: "attempt_invalidated", attempt: prefix.attempt, reason });
+        const interruptedBy = prefix.lightInterruptedBy === operation.id ? undefined : prefix.lightInterruptedBy;
+        const lostPrefix = rebaseConflict || !lightDeferred && (leftPrediction || prefix.invalidation.signal.aborted);
+        const causedBy = overtaken ?? tipMovedBy ?? preemptedBy ?? interruptedBy ?? (lostPrefix ? ahead?.operation.id : undefined);
+        append(operation.id, { type: "attempt_invalidated", attempt: prefix.attempt, reason,
+          cause: causedBy ? { kind: "landing", operationId: causedBy } : error instanceof PrefixInvalidated ? { kind: "integration_tip" } : { kind: "own_attempt" } });
         if (overtaken) progress(`[screen] ${reason}`);
         prefix.invalidation.abort();
         prefix.prepared.resolve(null);
@@ -2753,7 +2848,7 @@ export function createRunnerQueue(input: {
       // Commands an earlier process left running stop before recovery touches their checkouts.
       recovering = Promise.allSettled([...lanes.values(), ...attempts]).then(async () => {
         await executor.recover?.();
-        await Promise.all([...Object.values(machinePlaces).flat(), ...Object.values(machineChecks).map((entry) => entry.place)].map((place) => place.recover?.([])));
+        await Promise.all([...Object.values(machinePlaces).flat(), ...Object.values(lightPlaces), ...Object.values(machineChecks).map((entry) => entry.place)].map((place) => place.recover?.([])));
         // Every attempt cleans its machine first, so a recovery that fails here is reported, never a reason to stop.
         await remoteVerification?.recover?.(Object.entries(config.repos).flatMap(([repo, entry]) => entry.verifier === "boat" ? [repo] : []))
           .catch((error: unknown) => console.error(`[runner] ${message(error)}`));

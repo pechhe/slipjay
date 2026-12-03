@@ -1,6 +1,8 @@
+import { isAbsolute, normalize } from "node:path";
+import { LANDING_OPERATION_ID } from "../lib/runner/light-gate-capacity.ts";
 import { awaitHostBudget, hostShell, type HostBudgetClass } from "../lib/runner/host-budget.ts";
 import { CAPACITY_CLASSES, CAPACITY_WAIT_DEFAULT_HOURS, formatCapacityWaits, parseCapacityMemoryMax, type CapacityClass, type CapacityRequest } from "../lib/runner/host-capacity.ts";
-import { hostCapacityStatus, hostCapacityWaits, pollHostCapacity, recoverHostCapacity, runWithHostCapacity, sampleHostCapacity } from "../lib/runner/host-capacity-command.ts";
+import { hostCapacityStatus, hostCapacityWaits, lightGateHasRoom, pollHostCapacity, recoverHostCapacity, runWithHostCapacity, sampleHostCapacity } from "../lib/runner/host-capacity-command.ts";
 import { readCapacityPolicy } from "../lib/runner/host-capacity-local.ts";
 
 export async function runHostBudget(args: string[]): Promise<number> {
@@ -9,6 +11,7 @@ export async function runHostBudget(args: string[]): Promise<number> {
     console.log(JSON.stringify(policy ? { configured: true, policy } : { configured: false }));
     return 0;
   }
+  if (args[0] === "light-room" && args.length === 1) return lightGateHasRoom() ? 0 : 1;
   if (args[0] === "status" || args[0] === "recover") {
     if (args.length !== 1) throw new Error("usage: slipjay host-budget status|recover");
     console.log(JSON.stringify(args[0] === "status" ? hostCapacityStatus() : recoverHostCapacity()));
@@ -43,7 +46,11 @@ export async function runHostBudget(args: string[]): Promise<number> {
   }
   if (args[0] === "poll") {
     if (args.length !== 2) throw new Error("usage: slipjay host-budget poll '<request JSON>'");
-    const { memoryMaxBytes, ...request } = JSON.parse(args[1]!) as Omit<CapacityRequest, "bytes" | "queuedAt" | "admittedAt"> & { memoryMaxBytes?: unknown };
+    const { memoryMaxBytes, light, ...request } = JSON.parse(args[1]!) as Omit<CapacityRequest, "bytes" | "queuedAt" | "admittedAt">
+      & { memoryMaxBytes?: unknown; light?: { root: string; by: string } };
+    if (light !== undefined && (!light || request.lane !== "landing" || typeof light.root !== "string" || !isAbsolute(light.root)
+      || normalize(light.root) !== light.root || !light.root.endsWith("/light") || typeof light.by !== "string" || !LANDING_OPERATION_ID.test(light.by)))
+      throw new Error("invalid light gate reclaim scope");
     if (memoryMaxBytes !== undefined && (typeof memoryMaxBytes !== "number" || !Number.isSafeInteger(memoryMaxBytes) || memoryMaxBytes <= 0 || memoryMaxBytes % 4096 !== 0)) throw new Error("invalid host capacity request");
     if (!request || !/^[a-f0-9]{32}$/.test(request.id) || !CAPACITY_CLASSES.includes(request.lane)
       || typeof request.job !== "string" || request.job.length > 500 || !request.owner || !["holder", "process"].includes(request.owner.kind)
@@ -55,7 +62,7 @@ export async function runHostBudget(args: string[]): Promise<number> {
     // A process owner's smaller claim comes only from `run --memory-max`, which caps its own group; through poll only a
     // preview holder may ask, and pollHostCapacity then checks the kernel cap on its exact cgroup.
     if (memoryMaxBytes !== undefined && (request.lane !== "preview" || request.owner.kind !== "holder")) throw new Error("memoryMaxBytes is only for a preview holder");
-    console.log(JSON.stringify(pollHostCapacity(request, Date.now(), memoryMaxBytes as number | undefined)));
+    console.log(JSON.stringify(pollHostCapacity(request, Date.now(), memoryMaxBytes as number | undefined, undefined, undefined, light)));
     return 0;
   }
   if (args[0] === "run") {

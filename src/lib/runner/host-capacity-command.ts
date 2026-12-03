@@ -6,8 +6,9 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { capacityControllerState, capacityGroupEmpty, capacityGroupMemoryMax, capacityStorePath, currentCapacityOwner, readCapacityObservation, readCapacityPolicy, readCapacityResources, readContainerResidentBytes } from "./host-capacity-local.ts";
 import { openCapacityStore, readCapacityWaits } from "./host-capacity-store.ts";
-import { memoryCommitment, CAPACITY_OOM_SCORE_ADJUST, CAPACITY_WAIT_RETENTION_MS, summariseCapacityWaits, type CapacityClass, type CapacityRequest, type CapacityWaits } from "./host-capacity.ts";
+import { decideCapacity, memoryCommitment, CAPACITY_CLASSES, CAPACITY_OOM_SCORE_ADJUST, CAPACITY_WAIT_RETENTION_MS, summariseCapacityWaits, type CapacityClass, type CapacityPolicy, type CapacityReading, type CapacityRequest, type CapacityWaits } from "./host-capacity.ts";
 import { SYSTEMD_SLICE_ENV } from "./runner-contract.ts";
+import { LIGHT_GATE_BYTES, reclaimLightGate } from "./light-gate-capacity.ts";
 
 /**
  * A process owner is capped by runWithHostCapacity. A preview holder may claim less than its profile only when the kernel
@@ -24,7 +25,8 @@ export function requireCappedPreview(request: Pick<CapacityRequest, "lane" | "ow
 }
 
 /** One transaction per poll; the caller owns its wait and can keep it outside verification deadlines. */
-export function pollHostCapacity(request: Omit<CapacityRequest, "bytes" | "queuedAt" | "admittedAt">, now = Date.now(), memoryMaxBytes?: number, expectedBytes?: number, readMemoryMax?: (cgroup: string) => number | null) {
+export function pollHostCapacity(request: Omit<CapacityRequest, "bytes" | "queuedAt" | "admittedAt">, now = Date.now(), memoryMaxBytes?: number,
+  expectedBytes?: number, readMemoryMax?: (cgroup: string) => number | null, light?: { root: string; by: string }) {
   const policy = readCapacityPolicy();
   if (!policy) {
     if (memoryMaxBytes !== undefined) throw new Error("explicit --memory-max requires configured host capacity");
@@ -37,7 +39,8 @@ export function pollHostCapacity(request: Omit<CapacityRequest, "bytes" | "queue
   const store = openCapacityStore(capacityStorePath());
   let receipt: ReturnType<typeof store.poll>;
   try {
-    receipt = store.poll({ ...request, bytes, queuedAt: now, admittedAt: null }, policy, readCapacityObservation, now);
+    receipt = store.poll({ ...request, bytes, queuedAt: now, admittedAt: null }, policy, readCapacityObservation, now,
+      light ? () => reclaimLightGate(light.root, light.by) : undefined);
   } finally { store.close(); }
   if (receipt.request.admittedAt === now && receipt.request.owner.kind === "holder") startCapacitySampler(receipt.request);
   for (const preview of receipt.yields ?? []) stopYieldedPreview(preview);
@@ -84,6 +87,30 @@ export async function sampleHostCapacity(id: string, everyMs = CAPACITY_SAMPLE_E
   try {
     while (store.sample(id, readCapacityObservation)) await pause(everyMs, undefined, { signal });
   } finally { store.close(); }
+}
+
+/** Read fresh commitment and memory forecasts without placing a light request in the ledger. */
+export function lightGateHasRoom(now = Date.now()): boolean {
+  const policy = readCapacityPolicy();
+  if (!policy || policy.mode !== "enforce") return false;
+  const store = openCapacityStore(capacityStorePath());
+  try {
+    const requests = store.requests();
+    const observed = readCapacityObservation(requests);
+    const learned = store.typical(policy);
+    const typical = Object.fromEntries(CAPACITY_CLASSES.map((lane) => [lane, learned[lane].bytes])) as CapacityPolicy["typical"];
+    return forecastLightGateRoom({ ...policy, typical },
+      requests.filter((request) => observed.owners[request.id] !== "gone"), observed.reading, now);
+  } finally { store.close(); }
+}
+
+export function forecastLightGateRoom(policy: CapacityPolicy, requests: readonly CapacityRequest[],
+  reading: CapacityReading | null, now: number): boolean {
+  if (!reading || reading.memoryFullAvg10 === null || reading.memoryFullAvg10 >= 1) return false;
+  const ordinary: CapacityRequest = { id: "light-room-probe", job: "ordinary landing headroom", lane: "landing", owner: { kind: "holder", path: "", identity: "" },
+    bytes: policy.profiles.landing, cgroup: null, queuedAt: now, admittedAt: null };
+  return decideCapacity(policy, [...requests, ordinary], ordinary.id,
+    { ...reading, availableBytes: reading.availableBytes - LIGHT_GATE_BYTES }, now).admitted;
 }
 
 export function hostCapacityStatus() {

@@ -22,6 +22,8 @@ export const runnerConfigProblem = (config: RunnerConfig): string | null => {
       || typeof machine.account !== "string" || !/^[a-z_][a-z0-9_-]*$/.test(machine.account)) return `The runner config's machine "${name}" needs an SSH host or alias (account is separate), an absolute dedicated root and an account`;
     if (machine.places !== undefined && !(Number.isSafeInteger(machine.places) && machine.places >= 1 && machine.places <= 8))
       return `The runner config's machine "${name}" sets "places" to a whole number from 1 to 8`;
+    if (machine.lightPlace !== undefined && typeof machine.lightPlace !== "boolean")
+      return `The runner config's machine "${name}" sets "lightPlace" to something other than a boolean`;
     if (machine.checkPlace !== undefined && (typeof machine.checkPlace !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(machine.checkPlace)))
       return `The runner config's machine "${name}" sets "checkPlace" to the name of the boat pool its release-check place serves`;
     if (machine.buildPool !== undefined && (typeof machine.buildPool !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(machine.buildPool)))

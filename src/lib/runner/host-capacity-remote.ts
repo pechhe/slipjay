@@ -38,6 +38,7 @@ export async function admitMachineCapacity(input: {
   lane: CapacityClass;
   owner: CapacityOwner;
   slice: string;
+  light?: { root: string; by: string };
   signal: AbortSignal;
   policy?: { configured: boolean };
   onWait?: (line: string, waitedMs: number, finished: boolean) => void;
@@ -51,7 +52,7 @@ export async function admitMachineCapacity(input: {
     // diagnostics must distinguish it from the lane's kernel ceiling, including Docker's separate accounting domain.
     const cgroup = await input.control(`systemctl --user start ${shellWord(input.slice)}\nsystemctl --user show ${shellWord(input.slice)} --property=ControlGroup --value`, input.signal);
     if (!cgroup.startsWith("/")) throw new Error("host capacity cannot resolve the attempt cgroup");
-    const request = { id: input.id, job: input.job, lane: input.lane, owner: input.owner, cgroup };
+    const request = { id: input.id, job: input.job, lane: input.lane, owner: input.owner, cgroup, ...input.light ? { light: input.light } : {} };
     const script = `slipjay host-budget poll ${shellWord(JSON.stringify(request))}`;
     const now = input.now ?? Date.now;
     const sleep = input.sleep ?? ((ms, signal) => pause(ms, undefined, { signal }));

@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { CAPACITY_GROWTH_STEP_BYTES, CAPACITY_SAMPLE_FLOOR_BYTES, CAPACITY_SAMPLE_WINDOW, CAPACITY_WAIT_RETENTION_MS, decideCapacity, learnTypical, planLandingRoom, sameCapacityOwner, withLearnedTypical, type CapacityDecision, type CapacityPolicy, type CapacityReading, type CapacityRequest, type CapacitySample, type CapacityWait, type CapacityWaitOutcome } from "./host-capacity.ts";
 
+
 export type CapacityObservation = {
   reading: CapacityReading | null;
   owners: Readonly<Record<string, "alive" | "gone" | "unknown">>;
@@ -193,7 +194,8 @@ export function openCapacityStore(path: string) {
         return true;
       });
     },
-    poll(request: CapacityRequest, policy: CapacityPolicy, observe: (requests: readonly CapacityRequest[]) => CapacityObservation, now: number): CapacityReceipt {
+    poll(request: CapacityRequest, policy: CapacityPolicy, observe: (requests: readonly CapacityRequest[]) => CapacityObservation,
+      now: number, reclaimLight?: () => boolean): CapacityReceipt {
       return transaction(() => {
         const existing = all();
         const previous = existing.find((item) => item.id === request.id);
@@ -201,7 +203,7 @@ export function openCapacityStore(path: string) {
           || previous.cgroup !== request.cgroup || !sameCapacityOwner(previous.owner, request.owner))) {
           throw new Error(`host capacity request ${request.id} belongs to a different owner or commitment`);
         }
-        const observed = observe(previous ? existing : [...existing, request]);
+        let observed = observe(previous ? existing : [...existing, request]);
         const noted = notePeaks(existing, observed.reading, now);
         const registered = { ...noted.find((item) => item.id === request.id) ?? request, polledAt: now };
         const retained: CapacityRequest[] = [];
@@ -212,14 +214,21 @@ export function openCapacityStore(path: string) {
         if (observed.owners[request.id] === "gone") throw new Error("host capacity owner ended before admission");
         retained.push(registered);
         const learned = withLearnedTypical(policy, samples());
-        const decision = decideCapacity(learned, retained, registered.id, observed.reading, now);
+        let decision = decideCapacity(learned, retained, registered.id, observed.reading, now);
+        let lightReclaimPending = false;
+        if (!decision.admitted && registered.lane === "landing" && policy.mode === "enforce" && observed.owners[request.id] === "alive" && reclaimLight) {
+          lightReclaimPending = reclaimLight();
+          // Always sample after checking the light fence. Admission needs real headroom even if the light slice is empty.
+          observed = observe(retained);
+          decision = decideCapacity(learned, retained, registered.id, observed.reading, now);
+        }
         if (observed.owners[request.id] !== "alive" && registered.admittedAt === null) {
           decision.admitted = false;
           decision.reason = "request ownership cannot be established";
         }
         // A landing that cannot fit stops just enough previews to (SJ-275). Their claims stop counting now; the landing is
         // admitted by a later poll whose reading shows the memory back.
-        if (!decision.admitted && observed.owners[request.id] === "alive") {
+        if (!decision.admitted && observed.owners[request.id] === "alive" && !lightReclaimPending) {
           const stopping = planLandingRoom(learned, retained, registered.id, observed.reading, now, observed.giveWay);
           for (const item of stopping) {
             const yieldedFor = { landingId: registered.id, landingJob: registered.job, at: now, residentBytes: observed.reading!.currentBytes[item.id]! };

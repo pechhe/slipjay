@@ -27,6 +27,8 @@ export type ExecutionPolicy = {
   integrationBranch?: string;
   remote: string | null;
   requiredLandingVerification: VerificationDeclaration[];
+  /** Exact repository paths or directory prefixes (ending in `/`) eligible for light screening. */
+  lightLandingPaths?: string[];
   /** Optional cheap check run locally before the client contacts the runner. */
   landingPreflight?: LandingPreflight;
   /** The branch `slipjay promote` promotes the integration branch to. */
@@ -348,6 +350,15 @@ export function parseExecutionPolicy(raw: string, path: string = EXECUTION_POLIC
   try { return parsePolicyText(raw); } finally { policyLabel = previous; }
 }
 
+function lightLandingPaths(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 100 || !value.every((path) => typeof path === "string"
+    && path.length <= 512 && /^[\w.-]+(?:\/[\w.-]+)*\/?$/.test(path)
+    && path.replace(/\/$/, "").split("/").every((segment) => segment !== "." && segment !== ".." && segment !== ".git" && segment !== ".jj"))) {
+    fail("lightLandingPaths must list at most 100 relative file paths or directory prefixes (ending in /), without wildcards");
+  }
+  return [...new Set(value)];
+}
+
 function parsePolicyText(raw: string): ExecutionPolicy {
   if (typeof raw !== "string") fail("must be text");
   if (Buffer.byteLength(raw, "utf8") > POLICY_BYTES) fail("exceeds the 64 KiB policy budget");
@@ -382,6 +393,7 @@ function parsePolicyText(raw: string): ExecutionPolicy {
     integrationBranch: (parsed.integrationBranch as string | null | undefined) ?? undefined,
     remote: declaredPublicationRemote(parsed),
     requiredLandingVerification: landingGate(parsed),
+    ...(parsed.lightLandingPaths === undefined ? {} : { lightLandingPaths: lightLandingPaths(parsed.lightLandingPaths) }),
     ...(parsed.landingPreflight === undefined ? {} : { landingPreflight: landingPreflight(parsed.landingPreflight) }),
     ...releasePolicy(parsed),
     migrationFinalization: migrationFinalization(parsed.migrationFinalization),

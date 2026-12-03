@@ -104,6 +104,13 @@ export function capacityGroupMemoryMax(cgroup: string): number | null {
   return /^\d+$/.test(text) && Number.isSafeInteger(Number(text)) ? Number(text) : null;
 }
 
+/** Hierarchical unreclaimable memory, including charges surviving a descendant's exit. Missing groups have none. */
+export function capacityGroupResidentMemory(cgroup: string): number | null {
+  const stat = cgroupFile(cgroup, "memory.stat");
+  if (stat.state === "read") return residentBytes(stat.text);
+  return stat.state === "gone" && cgroupFile(cgroup, "cgroup.events").state === "gone" ? 0 : null;
+}
+
 /** Read-only: a dead controller alone does not release descendants, and an unreadable counter never means empty. */
 export function capacityControllerState(request: CapacityRequest): "alive" | "gone" | "unknown" {
   if (request.owner.kind === "holder") {

@@ -9,6 +9,8 @@ import { TEST_REPORT_DIR_ENV } from "./test-reports.ts";
 import { poolName } from "./boat-verifier.ts";
 import type { GateMachineConfig, LeaseBuildMachine, MachineVerification, RemoteAttempt, RemoteMachine } from "./runner-types.ts";
 import { admitMachineCapacity, capacityPolicyScript, decodeCapacityPolicy } from "./host-capacity-remote.ts";
+import { LANDING_OPERATION_ID, LIGHT_GATE_BYTES, LIGHT_GATE_SLICE, LIGHT_PREEMPTED } from "./light-gate-capacity.ts";
+import { LightGatePreempted } from "./runner-contract.ts";
 
 /**
  * Read from inside a scope of the attempt, while its slice exists: the attempt slice's memory peak, and the out-of-memory
@@ -48,7 +50,7 @@ async function retainedPaths(run: RemoteRun, checkout: string, base: string): Pr
 }
 
 /** A connection directory of the runner's: one per place, check place, build lease and host-load reader of a machine. */
-export const machineConnections = (home: string, machine: string, user: number | "check" | "build" | "host") => join(home, "ssh", `${machine}-${user}`);
+export const machineConnections = (home: string, machine: string, user: number | "check" | "light" | "build" | "host") => join(home, "ssh", `${machine}-${user}`);
 
 /**
  * The SSH options for a machine. Given `connections` (a directory of the runner's, one per place, build lease and host
@@ -107,7 +109,7 @@ export function machineBuildLease(name: string, config: Pick<GateMachineConfig, 
 }
 
 /** A shared SSH machine. No provider lifecycle or VM-wide cleanup belongs here. */
-export function machineVerification(name: string, config: GateMachineConfig, options: { run?: RemoteRun; scratch?: string; place?: number; check?: boolean; connections?: string } = {}): MachineVerification {
+export function machineVerification(name: string, config: GateMachineConfig, options: { run?: RemoteRun; scratch?: string; place?: number; check?: boolean; light?: boolean; connections?: string } = {}): MachineVerification {
   const run = options.run ?? runBoundedProcess;
   const { local, bundleMissing } = remoteFiles(run);
   const ssh = machineSshArgs(config, options.connections);
@@ -117,9 +119,10 @@ export function machineVerification(name: string, config: GateMachineConfig, opt
   // The release-check place (SJ-202) lives in `check`, apart from the gate places, and its slices are `release-check-*`,
   // which the machine ranks above agent work for CPU, rather than the gates' `slipjay-attempt-*`.
   const check = options.check === true;
+  const light = options.light === true;
   const place = options.place ?? 0;
-  const root = check ? `${machineRoot}/check` : place ? `${machineRoot}/place-${place}` : machineRoot;
-  const sliceOf = (id: string) => `${check ? "release-check" : "slipjay-attempt"}-${id}.slice`;
+  const root = light ? `${machineRoot}/light` : check ? `${machineRoot}/check` : place ? `${machineRoot}/place-${place}` : machineRoot;
+  const sliceOf = (id: string) => `${light ? LIGHT_GATE_SLICE : check ? "release-check" : "slipjay-attempt"}-${id}.slice`;
   const holder = `${root}/holder`;
   const repo = `${root}/checkout`;
   let busy = false;
@@ -127,7 +130,7 @@ export function machineVerification(name: string, config: GateMachineConfig, opt
   let recovering: Promise<void> | undefined;
   /** The last attempt's cleanup while it runs: a gate's landing publishes without waiting for it (SJ-223), so it may still hold the place. */
   let closing: Promise<void> | undefined;
-  const machine: RemoteMachine = { verifier: "machine", name, id: check ? `${name}/check` : place ? `${name}/${place}` : name, size: "machine", image: "fixed SSH machine" };
+  const machine: RemoteMachine = { verifier: "machine", name, id: light ? `${name}/light` : check ? `${name}/check` : place ? `${name}/${place}` : name, size: "machine", image: "fixed SSH machine" };
   const fail = (reason: string) => new Error(`Remote executor unavailable (machine ${name}): ${reason}`);
   async function control(script: string, signal?: AbortSignal, input?: Buffer, timeoutMs = 120_000): Promise<string> {
     const result = await run({ executable: "ssh", args: [...ssh, `bash -lc ${shellWord(`set -euo pipefail\nexport PATH="$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin"\n${script}`)}`],
@@ -193,7 +196,7 @@ ${recoverHolder()}`);
     available: () => !busy && !quarantine,
     reason: () => busy ? "machine place busy" : quarantine,
     recover,
-    async open({ checkout, candidate, base, integrationBranch, environment, signal, audit, onCapacityWait }): Promise<RemoteAttempt> {
+    async open({ checkout, candidate, base, integrationBranch, environment, signal, landingOperation, audit, onCapacityWait }): Promise<RemoteAttempt> {
       // Opening waits for the last attempt's cleanup still running: a batch check opens the place again at its next commit
       // the moment the last run ends, and without the wait every diagnosis step after a run found the place busy.
       if (closing) await closing;
@@ -211,10 +214,17 @@ ${recoverHolder()}`);
       const id = randomUUID().replaceAll("-", "");
       const path = `${root}/${id}`;
       const slice = sliceOf(id);
+      const revocationFile = light ? `${path}/${LIGHT_PREEMPTED}` : undefined;
+      const preempted = async (): Promise<LightGatePreempted | undefined> => {
+        if (!revocationFile) return;
+        const marker = shellWord(revocationFile);
+        const by = await control(`if [ -f ${marker} ]; then cat ${marker}; fi`, undefined, undefined, 2000).catch(() => "");
+        if (LANDING_OPERATION_ID.test(by)) return new LightGatePreempted(by);
+      };
       // Which of the machine's places this gate holds, so a repository can spread its CPU pinning across places (SJ-200).
       const attemptEnv = { TMPDIR: `${path}/scratch`, BUN_INSTALL_CACHE_DIR: `${machineRoot}/bun-cache`, SLIPJAY_GATE_MACHINE: name,
         // A release check is pinned to no gate place's CPUs; it says it is a check instead (SJ-202).
-        ...check ? { SLIPJAY_RELEASE_CHECK: "1" } : { SLIPJAY_GATE_PLACE: String(place), SLIPJAY_GATE_PLACES: String(config.places ?? 1) },
+        ...light ? {} : check ? { SLIPJAY_RELEASE_CHECK: "1" } : { SLIPJAY_GATE_PLACE: String(place), SLIPJAY_GATE_PLACES: String(config.places ?? 1) },
         SLIPJAY_ATTEMPT_ID: id, SLIPJAY_RESOURCE_PREFIX: `sj_${id}`, SLIPJAY_DOCKER_LABEL: `slipjay.attempt=${id}` };
       let scratch: string | undefined;
       let socket: string | undefined;
@@ -247,7 +257,8 @@ ${recoverHolder()}`);
         const account = home ??= await step("home", () => control('echo "$HOME"', signal));
         await mkdir(options.scratch ?? tmpdir(), { recursive: true });
         scratch = await mkdtemp(join(options.scratch ?? tmpdir(), "slipjay-machine-"));
-        const scoped = (script: string, unit: string) => remoteCommand({ executable: "bash", args: ["-c", `set -euo pipefail\n${script}`], cwd: path, env: attemptEnv }, unit, { home: account, account: config.account, slice });
+        const scope = { home: account, account: config.account, slice, revocationFile };
+        const scoped = (script: string, unit: string) => remoteCommand({ executable: "bash", args: ["-c", `set -euo pipefail\n${script}`], cwd: path, env: attemptEnv }, unit, scope);
         const resetCheckout = `rm -rf -- ${shellWord(repo)}\ngit init --quiet ${shellWord(repo)}`;
         const prepareCheckout = scoped(`mkdir -p ${shellWord(`${machineRoot}/bun-cache`)}
 if ! git -C ${shellWord(repo)} rev-parse --git-dir >/dev/null 2>&1 || ! git -C ${shellWord(repo)} for-each-ref --format='%(objectname)' >/dev/null 2>&1; then
@@ -265,14 +276,24 @@ exec 9>${shellWord(`${root}/control.lock`)}
 flock -n 9
 ${recoverHolder()}
 mkdir ${shellWord(holder)}
+mkdir -p ${shellWord(`${path}/scratch`)}
 printf '%s\\n' ${shellWord(id)} > ${shellWord(`${holder}/id.new`)}
 mv ${shellWord(`${holder}/id.new`)} ${shellWord(`${holder}/id`)}
-mkdir -p ${shellWord(`${path}/scratch`)}
 # Installer attests an enforced filesystem quota, bounding the dedicated root.
 [ -f ${shellWord(`${machineRoot}/quota-ready`)} ] || { echo 'gate root needs filesystem quota and quota-ready marker' >&2; exit 1; }
 exec 9>&-
 capacity=$(
-${capacityPolicyScript}
+${light ? `# Opportunistic: never enqueue or reserve a landing on the host budget. Fail closed on an unbounded slice.
+[ "$(systemctl --user show ${LIGHT_GATE_SLICE}.slice -p MemoryMax --value)" = ${LIGHT_GATE_BYTES} ] || exit 1
+[ "$(systemctl --user show ${LIGHT_GATE_SLICE}.slice -p MemorySwapMax --value)" = 0 ] || exit 1
+[ "$(systemctl --user show ${LIGHT_GATE_SLICE}.slice -p CPUWeight --value)" = 10 ] || exit 1
+systemctl --user start ${LIGHT_GATE_SLICE}.slice || exit 1
+uid=$(id -u) || exit 1
+cg="/user.slice/user-$uid.slice/user@$uid.service/${LIGHT_GATE_SLICE}.slice"
+[ "$(systemctl --user show ${LIGHT_GATE_SLICE}.slice -p ControlGroup --value)" = "$cg" ] || exit 1
+[ -w "/sys/fs/cgroup$cg/cgroup.kill" ] || exit 1
+slipjay host-budget light-room || exit 1
+printf '%s\\n' '{"configured":false}'` : capacityPolicyScript}
 )
 printf '%s\\n' "$capacity"
 # Keep SJ-223's one-round-trip unconfigured path; an opted-in host admits before checkout preparation.
@@ -282,7 +303,8 @@ fi`, signal))).split("\n");
         const capacityPolicy = decodeCapacityPolicy(acquiredLines[0] ?? "");
         capacityConfigured = capacityPolicy.configured;
         steps.hostCapacityWait = await admitMachineCapacity({ control, id, job: `${audit ? "Audit" : check ? "Release check" : "Landing gate"} ${candidate.slice(0, 12)}`, lane: audit ? "audit" : check ? "release" : "landing",
-          owner: { kind: "holder", path: `${holder}/id`, identity: id }, slice, signal, policy: capacityPolicy, onWait: onCapacityWait });
+          owner: { kind: "holder", path: `${holder}/id`, identity: id }, slice, signal, policy: capacityPolicy, onWait: onCapacityWait,
+          ...config.lightPlace && landingOperation && !light && !audit && !check ? { light: { root: `${machineRoot}/light`, by: landingOperation } } : {} });
         const heads = (capacityPolicy.configured ? (await step("prepare", () => control(prepareCheckout, signal))).split("\n") : acquiredLines.slice(1))
           .filter((head) => /^[0-9a-f]{40}$/.test(head));
         const ref = `refs/slipjay/machine/${id}`;
@@ -331,7 +353,9 @@ ${memoryReading}`, `slipjay-setup-${id}`), signal, undefined, 900_000));
                 const log = join(scratch!, "tunnel.log");
                 // The master's login command belongs to the attempt slice. Recovery stopping the slice ends the
                 // SSH connection and all reverse listeners, even if the runner died with its master still alive.
-                const session = `systemd-run --user --scope --quiet --collect --slice=${shellWord(slice)} --unit=${shellWord(`slipjay-tunnel-${id}`)} sleep infinity`;
+                const tunnelCommand = revocationFile
+                  ? `bash -c ${shellWord(`test ! -e ${shellWord(revocationFile)} || exit 75; exec sleep infinity`)}` : "sleep infinity";
+                const session = `systemd-run --user --scope --quiet --collect --slice=${shellWord(slice)} --unit=${shellWord(`slipjay-tunnel-${id}`)} ${tunnelCommand}`;
                 const opened = await run({ executable: "bash", args: ["-c", `exec ssh -f -M -o ControlPersist=no -S ${shellWord(socket)} ${ssh.map(shellWord).join(" ")} ${shellWord(session)} </dev/null >/dev/null 2>${shellWord(log)}`], cwd: tmpdir(), env: process.env, timeoutMs: 30_000, maxOutputBytes: 1024 });
                 if (opened.exitCode !== 0) throw fail(await readFile(log, "utf8").catch(() => "tunnel failed"));
               }
@@ -369,7 +393,7 @@ ${memoryReading}`, `slipjay-setup-${id}`), signal, undefined, 900_000));
                 stopping.signal.throwIfAborted();
                 request.abortSignal?.throwIfAborted();
                 const abortSignal = AbortSignal.any([stopping.signal, ...request.abortSignal ? [request.abortSignal] : []]);
-                const result = await run({ ...request, abortSignal, executable: "ssh", args: [...ssh, `bash -lc ${shellWord(remoteCommand({ ...request, cwd: join(repo, subdirectory), env }, unit, { home: account, account: config.account, slice }))}`], cwd: tmpdir(), env: process.env });
+                const result = await run({ ...request, abortSignal, executable: "ssh", args: [...ssh, `bash -lc ${shellWord(remoteCommand({ ...request, cwd: join(repo, subdirectory), env }, unit, scope))}`], cwd: tmpdir(), env: process.env });
                 // The local ssh client dying by a signal it did not ask for (killed, or the runner's host under pressure)
                 // loses the command as surely as a dropped connection: its exit says nothing about the candidate.
                 const clientKilled = result.signal !== null && !result.cancelled && !result.timedOut;
@@ -384,7 +408,8 @@ ${memoryReading}`, `slipjay-setup-${id}`), signal, undefined, 900_000));
             },
           },
           async finish() {
-            const output = await control(scoped(`cd ${shellWord(repo)}\n${worktreeComparison(tree, `${root}/tree-index`)}\n${memoryReading}`, `slipjay-finish-${id}`));
+            const output = await control(scoped(`cd ${shellWord(repo)}\n${worktreeComparison(tree, `${root}/tree-index`)}\n${memoryReading}`, `slipjay-finish-${id}`))
+              .catch(async (error: unknown) => { throw await preempted() ?? error; });
             const now = parseMemory(output.split("\n").findLast((entry) => entry.startsWith("memory "))?.slice("memory ".length) ?? "");
             // The attempt's slice is its own (named by the attempt) and outlives each scope, so its counter is the whole
             // attempt's CPU time, its preparation and install included.
@@ -395,7 +420,7 @@ ${memoryReading}`, `slipjay-setup-${id}`), signal, undefined, 900_000));
           close,
         };
       } catch (error) {
-        const reason = error instanceof Error ? error : new Error(String(error));
+        const reason = await preempted() ?? (error instanceof Error ? error : new Error(String(error)));
         await close().catch(() => undefined);
         throw Object.assign(reason, { remote: { machine, usageBefore: null, usage: null } });
       }

@@ -79,7 +79,7 @@ function stand() {
     if (script.includes("git write-tree")) return result(`${drift ? "changed\nchanged path docs/report.md;\nchanged path packages/renamed file;" : tree}\n${memoryAfter}`);
     return result();
   };
-  const make = (place?: number, check = false) => machineVerification("peach-box", { ssh: "peach-box", root: "/gate-root", account: "ubuntu" }, { run, ...place === undefined ? {} : { place }, ...check ? { check } : {} });
+  const make = (place?: number, check = false, light = false) => machineVerification("peach-box", { ssh: "peach-box", root: "/gate-root", account: "ubuntu" }, { run, ...place === undefined ? {} : { place }, check, light });
   return { scripts, bundles, make, capacity: (failed = false) => { capacity = true; capacityFailure = failed; }, failObserve: () => { observeFailure = true; }, corrupt: (failReset = false) => { fetchFailures = 1; reinitialiseFailure = failReset; }, refuseTunnel: () => { tunnelFailure = true; }, hold: () => { held = true; }, clean: (value: boolean) => { cleanAllowed = value; }, reachable: (value: boolean) => { reachable = value; }, setup: (value: boolean) => { setup = value; }, drift: () => { drift = true; }, lose: () => { lost = true; }, killClient: () => { clientKilled = true; }, policy: (value: string) => { basePolicy = value; }, cancelled: () => cancelled, report: (value: string) => { archive = value; }, memory: (before: string, after: string) => { memoryBefore = `memory ${before}`; memoryAfter = `memory ${after}`; } };
 }
 const open = (m: ReturnType<typeof machineVerification>, environment?: NodeJS.ProcessEnv, audit = false) => m.open({ environment, ...audit ? { audit } : {}, repo: "pechhe/yardsmith", slot: 0, screening: true, checkout: "/runner/checkout", base: "b".repeat(40), candidate: "c".repeat(40), integrationBranch: "develop", signal: new AbortController().signal });
@@ -123,6 +123,33 @@ test("fixed SSH attempt transfers the candidate, isolates command paths and labe
   const cleanup = s.scripts.findLast((script) => script.includes("docker rm"))!;
   assert.ok(cleanup.includes(shellWord(`label=slipjay.attempt=${label}`)));
   assert.doesNotMatch(cleanup, /prune|slipjay-run-\*|chown|keep-/);
+});
+
+test("the light place checks its own bounds, and does not poll, stamp, or recover landing budget", async () => {
+  const s = stand(), m = s.make(undefined, false, true);
+  await m.recover!([]);
+  const a = await open(m);
+  assert.equal(a.machine.id, "peach-box/light");
+  await a.executor.run(command);
+  await a.close();
+  const acquire = s.scripts.find((script) => script.includes("capacity=$("))!;
+  assert.match(acquire, /slipjaylight\.slice.*MemoryMax.*8589934592/);
+  assert.match(acquire, /slipjaylight\.slice.*MemorySwapMax/);
+  assert.match(acquire, /slipjay host-budget light-room \|\| exit 1/);
+  const admission = acquire.match(/^capacity=\$\([\s\S]*?^\)/m)![0];
+  const limits = `systemctl() { case "$*" in *MemoryMax*) echo 8589934592;; *MemorySwapMax*) echo 0;; *CPUWeight*) echo 10;; esac; }`;
+  for (const shell of [
+    `systemctl() { echo infinity; }; slipjay() { return 0; }`,
+    `${limits}\nslipjay() { return 1; }`,
+  ]) {
+    // Bash disables errexit *inside* the command substitution without inherit_errexit.
+    assert.throws(() => execFileSync("bash", ["-c", `set -e\nshopt -u inherit_errexit\n${shell}\n${admission}`]));
+  }
+  const gate = s.scripts.find((script) => script.includes("slipjay-command-"))!;
+  assert.match(gate, /\/light\/checkout/);
+  assert.match(gate, /--slice='slipjaylight-[a-f0-9]{32}\.slice'/);
+  assert.match(gate, /preempted/);
+  assert.doesNotMatch(s.scripts.join("\n"), /slipjay host-budget (poll|recover)|SLIPJAY_GATE_PLACE=/);
 });
 
 test("SSH loss with work alive quarantines across restart until recovery proves cleanup, with no gate replay", async () => {
