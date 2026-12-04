@@ -129,6 +129,13 @@ receipts remain for replay/custody diagnostics. Atomic rename plus file/director
 fsync precedes a successful claim acknowledgement. These small records are not
 subject to workspace sidecar pruning; released receipts are not active holds.
 
+On macOS, APFS can renumber a device on reboot. At the same canonical path,
+SlipJay refreshes only the device number when the inode and nonzero birth time
+still match, and every retained claim records a Darwin controller from a prior
+boot. This leaves the generation and claims
+intact and does not bypass a retirement fence. Without that boot evidence, or
+on Linux, a device number change is still an identity mismatch.
+
 Lock order is existing outer allocation/pool/name-writer locks, then
 `writer:canonical:<canonical-path>` as the innermost authority transition. Never
 acquire an outer lock while holding the canonical writer. Admission records a

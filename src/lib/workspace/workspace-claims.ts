@@ -6,7 +6,7 @@ import { holdersOfOpenFiles, openPathsByProcess } from "../host-disk/disk-holder
 import { processWorkingDirectories, workspaceHolders } from "./workspace-holders.ts";
 import { metadataHome, stateHome } from "./workspace-paths.ts";
 import { withWorkspaceTransaction, writeWorkspaceJson } from "../infra/workspace-transaction.ts";
-import { claimController, sameClaimController } from "./workspace-claim-identity.ts";
+import { claimController, darwinBootTimestamp, darwinClaimBoot, sameClaimController } from "./workspace-claim-identity.ts";
 import type { ClaimController } from "./workspace-claim-identity.ts";
 import { lastKnownTouch } from "./workspace-idle.ts";
 
@@ -231,12 +231,34 @@ async function fingerprint(root: string) {
   const info = await stat(root, { bigint: true });
   return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 }
+/** Darwin can renumber APFS devices on reboot. Only reconsider the device field, never the inode or birth time. */
+async function matchesAcrossDarwinBoot(generation: Generation, currentFingerprint: string): Promise<boolean> {
+  const format = /^\d+:([1-9]\d*:-?[1-9]\d*)$/;
+  const directory = format.exec(generation.fingerprint)?.[1];
+  if (!directory || directory !== format.exec(currentFingerprint)?.[1]) return false;
+  const activeClaims = generation.claims.filter((claim) => claim.state === "active");
+  if (!activeClaims.length) return false;
+  const boot = darwinBootTimestamp(await darwinClaimBoot() ?? "");
+  return boot !== null && activeClaims.every(({ controller }) => {
+    if (controller?.platform !== "darwin" || typeof controller.boot !== "string") return false;
+    const recordedBoot = darwinBootTimestamp(controller.boot);
+    return recordedBoot !== null && recordedBoot !== boot;
+  });
+}
 async function generationFor(root: string, repository: string, workspaceName: string): Promise<RecordState> {
   const currentFingerprint = await fingerprint(root);
   const record = await load(root) ?? { version: 1 as const, path: root, current: "", generations: [], receipts: {} };
   const current = record.generations.find((g) => g.id === record.current);
   if (current?.retirement) fail("CLAIM_RETIRING", "Checkout retirement is in progress or requires recovery");
-  if (current && !current.retired && current.fingerprint === currentFingerprint) return record;
+  if (current && !current.retired) {
+    if (current.fingerprint === currentFingerprint) return record;
+    if (await matchesAcrossDarwinBoot(current, currentFingerprint)) {
+      // Rebase the fingerprint under the writer, even if this request only replays its receipt.
+      current.fingerprint = currentFingerprint;
+      await save(record);
+      return record;
+    }
+  }
   if (retained(record).length) fail("CLAIM_GENERATION_CONFLICT", "Checkout identity changed while custody remains; recovery required");
   const generation: Generation = { id: randomUUID(), fingerprint: currentFingerprint, repository, workspaceName, retired: false, claims: [] };
   record.generations.push(generation); record.current = generation.id;

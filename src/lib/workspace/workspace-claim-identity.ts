@@ -2,6 +2,20 @@ import { readFile } from "node:fs/promises";
 import { platform } from "node:os";
 import { run } from "../infra/workspace-jj.ts";
 
+export async function darwinClaimBoot(): Promise<string | null> {
+  if (platform() !== "darwin") return null;
+  try {
+    const boot = await run("sysctl", ["-n", "kern.boottime"]);
+    return boot.code ? null : boot.stdout.trim() || null;
+  } catch { return null; }
+}
+
+/** The timeval is stable across timezones; the optional local-time rendering is not. */
+export function darwinBootTimestamp(raw: string): string | null {
+  const [, sec, usec] = /^\{ *sec *= *(\d+), *usec *= *(\d+) *\}(?: +[^\r\n]+)?$/.exec(raw.trim()) ?? [];
+  return sec && usec ? `${BigInt(sec)}:${BigInt(usec)}` : null;
+}
+
 /** Liveness diagnostics only: identity loss never authorizes claim release. */
 export type ClaimController = { platform: string; pid: number; boot: string; start: string };
 export async function claimController(pid: number = process.pid): Promise<ClaimController | null> {
@@ -14,9 +28,9 @@ export async function claimController(pid: number = process.pid): Promise<ClaimC
       return { platform: "linux", pid, boot: boot.trim(), start: fields[19] };
     }
     if (platform() === "darwin") {
-      const [boot, start] = await Promise.all([run("sysctl", ["-n", "kern.boottime"]), run("ps", ["-p", String(pid), "-o", "lstart="])]);
-      if (boot.code || start.code || !boot.stdout.trim() || !start.stdout.trim()) return null;
-      return { platform: "darwin", pid, boot: boot.stdout.trim(), start: start.stdout.trim() };
+      const [boot, start] = await Promise.all([darwinClaimBoot(), run("ps", ["-p", String(pid), "-o", "lstart="])]);
+      if (!boot || start.code || !start.stdout.trim()) return null;
+      return { platform: "darwin", pid, boot, start: start.stdout.trim() };
     }
   } catch { /* Unreadable means recovery-required, never dead custody. */ }
   return null;
