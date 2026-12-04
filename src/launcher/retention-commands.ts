@@ -8,6 +8,8 @@ import { cleanupLandedWorkspace, describeRetention, removeWorkspace } from "../l
 import { archiveWorkspace, latestArchiveFor, listArchives, processArchiveRequests, restoreArchive } from "../lib/workspace/workspace-archive.ts";
 import { latestReleaseFor, listReleaseResults, readReleaseResult, releaseWorkspace } from "../lib/workspace/workspace-release.ts";
 import { releaseAbandonedRetirementFences } from "../lib/workspace/workspace-claims.ts";
+import { refreshIntegrationBranch } from "../lib/workspace/workspace-create.ts";
+import type { IntegrationRefresh } from "../lib/workspace/workspace-create.ts";
 import { jj, revisionFacts, workspaceContext } from "../lib/infra/workspace-jj.ts";
 import { withWorkspaceTransaction } from "../lib/infra/workspace-transaction.ts";
 import { refreshPrimaryCheckoutDependencies } from "../lib/landing/landing-client-steps.ts";
@@ -206,6 +208,9 @@ export async function runMaintain(rest: string[]): Promise<void> {
   // A machine nobody lands from keeps its primary checkout on an older integrated parent
   // unless someone moves it by hand. Move it the way `land` does, but only when it holds
   // nothing of its own, so the hourly pass never rebases a checkout someone is editing.
+  // Nobody starting or landing there also means nobody fetches, so the pass fetches first:
+  // otherwise it follows a local bookmark that never moves (peach-live, 2-4 Dec 2026).
+  let integrationRefresh: IntegrationRefresh | null = null;
   let primaryCheckout: PrimaryCheckoutOutcome | null = null;
   let primaryCheckoutError: string | null = null;
   let integrationBranch: string | null = null;
@@ -217,6 +222,7 @@ export async function runMaintain(rest: string[]): Promise<void> {
     if (context) {
       const primaryContext = context;
       integrationBranch = context.integrationBranch;
+      integrationRefresh = await refreshIntegrationBranch(context);
       primaryCheckout = await withWorkspaceTransaction(
         `integrate:${resolve(context.integration.root)}:${context.integrationBranch}`,
         () => primaryCheckoutDisposition(primaryContext, { jj, revisionFacts, refreshPrimaryDependencies: refreshPrimaryCheckoutDependencies }, { carryEdits: false }),
@@ -240,7 +246,7 @@ export async function runMaintain(rest: string[]): Promise<void> {
     try { eviction = (await evictIdleWorkspaces(process.cwd())).outcome; }
     catch (error) { evictionError = error instanceof Error ? error.message : String(error); }
   }
-  if (json) console.log(JSON.stringify({ ...upgrade === null ? {} : { upgrade }, ...runnerUpgrade === null ? {} : { runnerUpgrade }, retirementFences, requests: outcomes, evictions: eviction, ...evictionError === null ? {} : { evictionError }, ...disk === null ? {} : { disk }, ...diskError === null ? {} : { diskError }, ...primaryCheckout === null ? {} : { primaryCheckout }, ...primaryCheckoutError === null ? {} : { primaryCheckoutError } }, null, 2));
+  if (json) console.log(JSON.stringify({ ...upgrade === null ? {} : { upgrade }, ...runnerUpgrade === null ? {} : { runnerUpgrade }, retirementFences, requests: outcomes, evictions: eviction, ...evictionError === null ? {} : { evictionError }, ...disk === null ? {} : { disk }, ...diskError === null ? {} : { diskError }, ...integrationRefresh === null ? {} : { integrationRefresh }, ...primaryCheckout === null ? {} : { primaryCheckout }, ...primaryCheckoutError === null ? {} : { primaryCheckoutError } }, null, 2));
   else {
     for (const [label, outcome] of [["upgrade", upgrade], ["runner upgrade", runnerUpgrade]] as const) {
       if (!outcome) continue;
@@ -252,6 +258,8 @@ export async function runMaintain(rest: string[]): Promise<void> {
     for (const entry of retirementFences) console.log(`released retirement fence\t${entry.path}\t${entry.reason}`);
     // A request that could not be read has no workspace path to name, so it names the request instead.
     for (const entry of outcomes) console.log(`${entry.outcome}\t${entry.workspacePath || entry.requestId}\t${entry.reason}`);
+    if (integrationRefresh?.outcome === "failed")
+      console.error(`could not fetch ${integrationBranch}${integrationRefresh.detail ? `: ${integrationRefresh.detail}` : ""}; following the local branch`);
     if (primaryCheckout?.action === "moved") console.log(`moved primary checkout onto ${integrationBranch}`);
     else if (primaryCheckout?.warning) console.error(`left primary checkout\t${primaryCheckout.reason}\t${primaryCheckout.warning}`);
     if (primaryCheckoutError !== null) console.error(`could not move primary checkout: ${primaryCheckoutError}`);

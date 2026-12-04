@@ -523,14 +523,31 @@ async function syncLocalIntegrationBookmark(context: WorkspaceContext, remote: s
 /**
  * Bring the integration branch up to its declared remote before a new workspace
  * is based on it, so work started on one machine sees what another has landed.
- * A start within `START_FETCH_REUSE_MS` of the last successful one reuses that
- * fetch, and a start arriving while another fetches waits for it and reuses it, so
- * a burst of starts fetches once. Best effort: offline or failing, the workspace
- * starts from the local branch and landing still fetches and rebases.
+ * Best effort: offline or failing, the workspace starts from the local branch and
+ * landing still fetches and rebases.
  */
 async function refreshIntegration(context: WorkspaceContext) {
+  const refreshed = await refreshIntegrationBranch(context);
+  if (refreshed.outcome === "fetched") await followIntegration(context);
+  else if (refreshed.outcome === "failed")
+    console.error(`[fetch] could not refresh ${context.integrationBranch} from ${publicationRemote(context)}${refreshed.detail ? `: ${refreshed.detail}` : ""}; starting from the local branch`);
+}
+
+/** What `refreshIntegrationBranch` did: `none` when the repository declares no remote. */
+export type IntegrationRefresh = { outcome: "fetched" | "reused" | "failed" | "none"; detail?: string };
+
+/**
+ * Fetch the integration branch from its declared remote and fast-forward the local
+ * bookmark to it. Starts and the hourly `maintain` share it: on a machine nobody
+ * starts or lands from, `maintain` is the only thing that fetches, so without it the
+ * primary checkout would follow a local bookmark that never moves. One within
+ * `START_FETCH_REUSE_MS` of the last successful fetch reuses it, and one arriving while
+ * another fetches waits for it and reuses it, so a burst fetches once. A fetch that
+ * fails is reported, never thrown; a diverged local bookmark still throws.
+ */
+export async function refreshIntegrationBranch(context: WorkspaceContext): Promise<IntegrationRefresh> {
   const remote = publicationRemote(context);
-  if (!remote) return;
+  if (!remote) return { outcome: "none" };
   const key = `${resolve(context.integration.root)}\0${remote}\0${context.integrationBranch}`;
   const marker = join(startFetchHome(), `${createHash("sha256").update(key).digest("hex")}.stamp`);
   const fresh = async () => {
@@ -542,24 +559,23 @@ async function refreshIntegration(context: WorkspaceContext) {
   if (await fresh()) {
     // The fetch is reused, but the bookmark may have stopped tracking since.
     await syncLocalIntegrationBookmark(context, remote);
-    return;
+    return { outcome: "reused" };
   }
-  // Held for one bounded fetch, and only by starts of this repository and branch.
-  await withWorkspaceTransaction(`fetch:${key}`, async () => {
+  // Held for one bounded fetch, and only by fetches of this repository and branch.
+  return withWorkspaceTransaction(`fetch:${key}`, async (): Promise<IntegrationRefresh> => {
     if (await fresh()) {
       await syncLocalIntegrationBookmark(context, remote);
-      return;
+      return { outcome: "reused" };
     }
     const fetched = await fetchIntegration(context.integration.root, remote, context.integrationBranch, { timeoutMs: START_FETCH_TIMEOUT_MS });
     if (fetched.code === 0) {
       await mkdir(startFetchHome(), { recursive: true, mode: 0o700 });
       await writeFile(marker, "");
       await syncLocalIntegrationBookmark(context, remote);
-      await followIntegration(context);
-      return;
+      return { outcome: "fetched" };
     }
     const detail = (fetched.stderr || fetched.stdout).trim().split(/\r?\n/).at(-1);
-    console.error(`[fetch] could not refresh ${context.integrationBranch} from ${remote}${detail ? `: ${detail}` : ""}; starting from the local branch`);
+    return detail ? { outcome: "failed", detail } : { outcome: "failed" };
   });
 }
 

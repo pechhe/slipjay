@@ -232,6 +232,36 @@ test("maintain moves a clean primary checkout onto the integration head", async 
 });
 
 /**
+ * On a machine nobody starts or lands from, nothing fetched either: the local
+ * integration bookmark froze, so the pass kept "moving" the primary onto the same old
+ * head while another machine's landings reached the remote (peach-live, 2-4 Dec 2026,
+ * where Live's audit then ran two-day-old code). The pass fetches before it moves.
+ */
+test("maintain fetches the integration branch another machine published before moving the primary checkout", async () => {
+  const f = await project();
+  try {
+    const elsewhere = join(f.root, "elsewhere");
+    jj(f.root, ["git", "clone", f.remote, elsewhere]);
+    await writeFile(join(elsewhere, "published.txt"), "published\n");
+    jj(elsewhere, ["commit", "-m", "Published from another machine"]);
+    jj(elsewhere, ["bookmark", "set", "main", "-r", "@-"]);
+    jj(elsewhere, ["git", "push", "--remote", "origin", "--bookmark", "main"]);
+    const published = jj(elsewhere, ["log", "-r", "main", "--no-graph", "-T", "commit_id"]);
+    assert.notEqual(jj(f.repo, ["log", "-r", "main", "--no-graph", "-T", "commit_id"]), published, "this machine has not fetched it");
+
+    const result = maintain(f.repo);
+    assert.equal(result.status, 0, result.stderr);
+    const reported = JSON.parse(result.stdout) as { integrationRefresh?: { outcome: string }; primaryCheckout?: { action: string } };
+    assert.deepEqual(reported.integrationRefresh, { outcome: "fetched" });
+    assert.deepEqual(reported.primaryCheckout, { action: "moved" });
+    assert.equal(jj(f.repo, ["log", "-r", "@-", "--no-graph", "-T", "commit_id"]), published);
+    assert.equal(await readFile(join(f.repo, "published.txt"), "utf8"), "published\n");
+  } finally {
+    await f.dispose();
+  }
+}, 120_000);
+
+/**
  * The pass is a timer, not a person: it must never carry or rebase a checkout that
  * holds work of its own. Uncommitted edits and unlanded commits both stay where they
  * are, exactly as `land` leaves a conflicted one.
