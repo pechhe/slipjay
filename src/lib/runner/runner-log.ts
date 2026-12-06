@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { admissionLane, admits, awaitingReplacement, recoveryKey, RECEIPT_KEY_EVENT_TYPES, RECEIPT_SETTLEMENT_EVENT_TYPES, repositoryKey, RUNNER_CONTROL_ID, RUNNER_DEFAULT_WORKERS, RUNNER_DEFAULT_DEPLOY_WORKERS, TERMINAL_EVENT_TYPES } from "./runner-contract.ts";
+import { admissionLane, admits, awaitingReplacement, recoveryKey, RECEIPT_KEY_EVENT_TYPES, RECEIPT_SETTLEMENT_EVENT_TYPES, repositoryKey, RUNNER_CONTROL_ID, RUNNER_DEFAULT_WORKERS, RUNNER_DEFAULT_DEPLOY_WORKERS, servedDeploy, TERMINAL_EVENT_TYPES } from "./runner-contract.ts";
+import { PROMOTION_FINISHED_VERIFICATIONS, PROMOTION_GREEN_COMMITS } from "./runner-promotion.ts";
 import type { AuditOperation, DeployOperation, HeldIntegrationState, LandingOperation, Operation, OperationEvent, OperationLog, OperationLogProjections, PublishedLanding, ReleaseOperation, ResetOperation, RunRecord, StoredEvent, VerificationOperation, WatchOperation, WatchRepository } from "./runner-types.ts";
 
 export function newOperationId(): string {
@@ -57,6 +58,156 @@ export const metricsWindowSql = (repo: boolean): string => `SELECT seq, operatio
     UNION SELECT operation_id FROM events WHERE type = 'client' AND at >= ?)
   AND seq > ? ORDER BY seq LIMIT ?`;
 
+/** One ended release, deploy, audit or verification: its submission and terminal event, its newest batch outcome if it ran one, and the head an audit resolved. */
+type EndingRow = { operation_id: string; repo: string; kind: string; environment: string | null; commit_id: string | null; submitted: number; seq: number;
+  ending: string; batch: string | null; head: string | null };
+/** One published landing: the commit it published and the base it published it on. */
+type LandingRow = { operation_id: string; repo: string; commit_id: string; base: string };
+
+/**
+ * The ended operations that say what a repository's releases, deploys to each environment, audits and checks stand at
+ * now, however old, so each reader answers as it did before a pass. Each history is kept from the newest operation that
+ * settled it on: promotion and the release watchdog walk back to the newest release that shipped; `servedCommit`, the
+ * staging green and the watchdog to the newest deploy that served and the newest that deployed; `auditSummary` to the
+ * newest audit that ran green in full; the watchdog's batch health to the newest green check no red check named as its
+ * shorter candidate, which resets what came before it. A history nothing has settled yet is kept whole, as its readers
+ * walk it all. Beyond those, what a reader looks further back for:
+ * - a promotion state's newest finished verifications, for a lookup naming the commit of one of them the newest finished
+ *   ones of other commits, and the newest ordinary check to pass and to fail;
+ * - the staging-green commits a promotion may still choose: every green staging deploy the recorded landings do not
+ *   prove behind the newest shipped commit (all of them when nothing shipped), and the newest deploy of each of the
+ *   newest `PROMOTION_GREEN_COMMITS` green commits;
+ * - for each project an environment's deploys served, the newest deploy that served it and the newest that served it at a
+ *   URL, which a deploy restores to when it rolls back;
+ * - while an audit failure is open, the landings `auditSummary` names as its suspects, those on each failing head's
+ *   recorded ancestry down to where it meets the last green audit's, and the green audit's ancestry down to there.
+ * Readers list operations newest submitted first, and those rules read them in that order.
+ */
+function settledHistory(rows: readonly EndingRow[], landingRows: readonly LandingRow[]): Set<string> {
+  const ended = rows.map((row) => ({ ...row, ending: JSON.parse(row.ending) as OperationEvent,
+    batch: row.batch ? JSON.parse(row.batch) as Extract<OperationEvent, { type: "batch_outcome" }> : undefined }));
+  type Ended = (typeof ended)[number];
+  const kept = new Set<string>();
+  const keep = (entry: Ended | undefined) => { if (entry) kept.add(entry.operation_id); };
+  const shorter = new Set(ended.flatMap(({ repo, batch }) => batch?.outcome === "red" && batch.shorterCandidate ? [`${repo}\n${batch.shorterCandidate}`] : []));
+  const recordOf = ({ ending }: Ended) => ending.type === "deployed" ? ending.record : ending.type === "failed" ? ending.deployment : undefined;
+  // As `auditSummary` reads an audit green: it ran every declared command to a pass, none skipped or reused.
+  const greenAudit = ({ ending }: Ended): boolean => ending.type === "audited" && Boolean(ending.commit) && ending.commands.length > 0
+    && ending.passed.length === ending.commands.length && !ending.skipped.length && !ending.reused.length;
+  // What settles each history; a deploy history has two, and keeps back to the older of the newest of each that happened.
+  const settles = (entry: Ended): boolean[] => {
+    const { kind, repo, ending, batch } = entry;
+    if (kind === "release") return [ending.type === "released"];
+    if (kind === "deploy") return [ending.type === "deployed", recordOf(entry)?.projects.some(servedDeploy) === true];
+    if (kind === "audit") return [greenAudit(entry)];
+    // As the watchdog reads a check green, which reads no check that was superseded or cancelled.
+    return [(batch?.outcome === "green" || batch?.outcome === "flaky" && batch.verified === true) && !shorter.has(`${repo}\n${batch.head}`)
+      && ending.type !== "superseded" && ending.type !== "cancelled"];
+  };
+  const histories = new Map<string, { entries: Ended[]; newest: (number | undefined)[] }>();
+  // Each repository's operations of each kind (deploys per environment), newest submitted first, as the readers list them.
+  const listed = new Map<string, Ended[]>();
+  const list = (key: string) => { let entries = listed.get(key); if (!entries) listed.set(key, entries = []); return entries; };
+  for (const row of ended) {
+    const key = `${row.repo}\n${row.kind}\n${row.kind === "deploy" ? row.environment : ""}`;
+    list(key).push(row);
+    // Of the verifications, the watchdog walks back only through batch checks.
+    if (row.kind === "verification" && !row.batch) continue;
+    let history = histories.get(key);
+    if (!history) histories.set(key, history = { entries: [], newest: [] });
+    history.entries.push(row);
+    settles(row).forEach((settling, index) => { if (settling && row.seq > (history.newest[index] ?? -1)) history.newest[index] = row.seq; });
+  }
+  for (const { entries, newest } of histories.values()) {
+    const settledAt = newest.filter((seq) => seq !== undefined);
+    const from = settledAt.length ? Math.min(...settledAt) : -1;
+    for (const entry of entries) if (entry.seq >= from) keep(entry);
+  }
+  for (const entries of listed.values()) entries.sort((a, b) => b.submitted - a.submitted);
+  const landings = new Map<string, Map<string, LandingRow>>();
+  // A commit published once; a reland that found it already published repeats the landing, and the first stands.
+  for (const row of landingRows) {
+    let published = landings.get(row.repo);
+    if (!published) landings.set(row.repo, published = new Map());
+    if (!published.has(row.commit_id)) published.set(row.commit_id, row);
+  }
+  for (const [key, entries] of listed) {
+    const [repo = "", kind, environment] = key.split("\n");
+    const published = landings.get(repo) ?? new Map<string, LandingRow>();
+    if (kind === "verification") {
+      // A promotion lists the newest finished checks of commits it does not name: those of the newest, and for a lookup that
+      // names one of them, the newest of the others.
+      const finished = entries.filter((entry) => entry.ending.type === "verified" || entry.ending.type === "failed");
+      const newest = finished.slice(0, PROMOTION_FINISHED_VERIFICATIONS);
+      newest.forEach(keep);
+      for (const commit of new Set(newest.map((entry) => entry.commit_id)))
+        finished.filter((entry) => entry.commit_id !== commit).slice(0, PROMOTION_FINISHED_VERIFICATIONS).forEach(keep);
+      for (const type of ["verified", "failed"]) keep(entries.find((entry) => !entry.batch && entry.ending.type === type));
+    }
+    if (kind === "deploy") {
+      // `previousUrls`: per project, the newest deploy that served it, and the newest that served it at a URL.
+      const served = new Set<string>(), located = new Set<string>();
+      for (const entry of entries) for (const project of recordOf(entry)?.projects ?? []) {
+        if (!servedDeploy(project)) continue;
+        if (!served.has(project.name)) { served.add(project.name); keep(entry); }
+        if (project.url && !located.has(project.name)) { located.add(project.name); keep(entry); }
+      }
+    }
+    if (kind === "deploy" && environment === "staging") {
+      // A promotion may choose any green commit not behind the newest shipped one: what the recorded landings do not prove
+      // an ancestor of it stays, in whatever order staging deployed them.
+      const green = entries.filter((entry) => entry.ending.type === "deployed");
+      const shipped = listed.get(`${repo}\nrelease\n`)?.find((entry) => entry.ending.type === "released");
+      const behind = new Set<string>();
+      for (let commit = shipped?.commit_id ? published.get(shipped.commit_id)?.base : undefined; commit && !behind.has(commit);) {
+        behind.add(commit);
+        commit = published.get(commit)?.base;
+      }
+      for (const entry of green) if (!entry.commit_id || !behind.has(entry.commit_id)) keep(entry);
+      // And the newest deploy of each of the commits a promotion lists by default, behind or not.
+      const commits = new Set<string | null>();
+      for (const entry of green) {
+        if (commits.has(entry.commit_id)) continue;
+        if (commits.size === PROMOTION_GREEN_COMMITS) break;
+        commits.add(entry.commit_id);
+        keep(entry);
+      }
+    }
+    if (kind === "audit") {
+      // The open failure: the failing verdicts after the newest green one, in the order `auditSummary` reads them.
+      const verdicts = entries.filter((entry) => entry.ending.type === "audited" || entry.ending.type === "failed" && entry.ending.inconclusive !== true)
+        .sort((a, b) => a.seq - b.seq);
+      const green = verdicts.findLast(greenAudit);
+      // Its suspects are the failing heads' ancestry less the green commit's. Each failing head's ancestry is kept down to
+      // where it meets the green one, and the green one's down to the deepest such meeting point, so the difference is the
+      // same whether what lies below that point is kept or not.
+      const greenChain: LandingRow[] = [];
+      const greenIndex = new Map<string, number>();
+      for (let commit = green?.ending.type === "audited" ? green.ending.commit : null; commit && !greenIndex.has(commit);) {
+        const landing = published.get(commit);
+        if (!landing) break;
+        greenIndex.set(commit, greenChain.push(landing) - 1);
+        commit = landing.base;
+      }
+      let greenPrefix = 0;
+      for (const failing of verdicts.slice(green ? verdicts.indexOf(green) + 1 : 0)) {
+        const seen = new Set<string>();
+        for (let commit = failing.ending.type === "audited" ? failing.ending.commit : failing.head; commit && !seen.has(commit);) {
+          const met = greenIndex.get(commit);
+          if (met !== undefined) { greenPrefix = Math.max(greenPrefix, met); break; }
+          const landing = published.get(commit);
+          if (!landing) break;
+          seen.add(commit);
+          kept.add(landing.operation_id);
+          commit = landing.base;
+        }
+      }
+      for (const landing of greenChain.slice(0, greenPrefix)) kept.add(landing.operation_id);
+    }
+  }
+  return kept;
+}
+
 /** Pages one prune hands back, and the free bytes a pre-incremental ledger needs before a VACUUM converts it. */
 const RECLAIM_PAGES_PER_PASS = 4096;
 const CONVERT_FREE_BYTES = 64 * 1024 * 1024;
@@ -112,7 +263,9 @@ export function openOperationLog(path: string, { workers = RUNNER_DEFAULT_WORKER
     WHERE seq > ? ORDER BY seq LIMIT ?`);
   const selectOperation = db.prepare(`SELECT seq, operation_id, at, data FROM events
     WHERE operation_id = ? AND seq > ? ORDER BY seq LIMIT ?`);
-  const maxSeq = db.prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM events");
+  // The highest sequence ever issued, which forgetting the newest events does not lower: a cursor once valid stays valid.
+  const maxSeq = db.prepare(`SELECT MAX(COALESCE((SELECT MAX(seq) FROM events), 0),
+    COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'events'), 0)) AS seq`);
   const latestSeq = () => Number((maxSeq.get() as { seq: number }).seq);
   // A window keeps whole operations: those submitted since `since` (of `repo`), the runner's own control operation, and the
   // clients' operations that began or reported since then, which a projection reads beside them. Every source is an index seek,
@@ -564,14 +717,31 @@ export function openOperationLog(path: string, { workers = RUNNER_DEFAULT_WORKER
         const current = newestLanding.get(row.repo);
         if (!current || row.seq > current.seq) newestLanding.set(row.repo, { seq: row.seq, operationId: row.operation_id });
       }
+      // So is what each repository's releases, deploys to each environment, audits and checks say now (see `settledHistory`).
+      const settled = settledHistory(db.prepare(`SELECT submitted.operation_id AS operation_id, lower(json_extract(submitted.data, '$.repo')) AS repo,
+          json_extract(submitted.data, '$.kind') AS kind, json_extract(submitted.data, '$.environment') AS environment,
+          json_extract(submitted.data, '$.commitId') AS commit_id, submitted.seq AS submitted, ending.seq AS seq, ending.data AS ending,
+          (SELECT batch.data FROM events batch WHERE batch.operation_id = submitted.operation_id AND batch.type = 'batch_outcome' ORDER BY batch.seq DESC LIMIT 1) AS batch,
+          (SELECT json_extract(head.data, '$.commit') FROM events head WHERE head.operation_id = submitted.operation_id AND head.type = 'audit_head' ORDER BY head.seq DESC LIMIT 1) AS head
+        FROM events submitted JOIN events ending ON ending.operation_id = submitted.operation_id AND ending.type IN ${terminalTypes}
+        WHERE submitted.type = 'submitted' AND json_extract(submitted.data, '$.kind') IN ('release', 'deploy', 'audit', 'verification')`).all() as EndingRow[],
+      db.prepare(`SELECT landed.operation_id AS operation_id, lower(json_extract(submitted.data, '$.repo')) AS repo,
+          json_extract(landed.data, '$.commitId') AS commit_id, json_extract(landed.data, '$.base') AS base
+        FROM events landed JOIN events submitted ON submitted.operation_id = landed.operation_id AND submitted.type = 'submitted'
+        WHERE landed.type = 'landed' ORDER BY landed.seq`).all() as LandingRow[]);
       // An operation is whole while it is open, while any of it is inside the window, while its retained evidence is not yet
       // recorded as expired (a claim holding it open never expires, so its files are still there), and — for the facts, which
-      // are what the horizon would take — while its caller names it or it is a repository's newest landing.
-      const whole = (excluded: string[]) => `operation_id IN (SELECT operation_id FROM events WHERE type = 'submitted' AND at <= ?)
-        AND operation_id NOT IN (SELECT operation_id FROM events WHERE at > ?)
+      // are what the horizon would take — while its caller names it or it is one of those above. Recording its evidence
+      // expired, which a pass does weeks after the operation ended, is no activity of its own: counting it pushed every
+      // operation's window from 31 days to as many as 61.
+      const whole = `operation_id IN (SELECT operation_id FROM events WHERE type = 'submitted' AND at <= ?)
+        AND operation_id NOT IN (SELECT operation_id FROM events WHERE type <> 'evidence_expired' AND at > ?)
         AND operation_id NOT IN (SELECT operation_id FROM events WHERE type = 'submitted' AND operation_id NOT IN (SELECT operation_id FROM events WHERE type IN ${terminalTypes}))
-        AND operation_id NOT IN (SELECT operation_id FROM events WHERE type = 'source_retained' AND operation_id NOT IN (SELECT operation_id FROM events WHERE type = 'evidence_expired'))${excluded.length ? `\n        AND operation_id NOT IN (${excluded.map(() => "?").join(",")})` : ""}`;
-      const anchored = [...keep, ...[...newestLanding.values()].map((entry) => entry.operationId)];
+        AND operation_id NOT IN (SELECT operation_id FROM events WHERE type = 'source_retained' AND operation_id NOT IN (SELECT operation_id FROM events WHERE type = 'evidence_expired'))
+        AND operation_id NOT IN (SELECT value FROM json_each(?))`;
+      // Bound as one JSON array: what is kept may be thousands of operations, more than a statement takes as parameters.
+      const kept = JSON.stringify([...keep]);
+      const anchored = JSON.stringify([...keep, ...[...newestLanding.values()].map((entry) => entry.operationId), ...settled]);
       const remove = (where: string, ...bindings: (string | number)[]) => {
         const found = Number((db.prepare(`SELECT COUNT(*) AS count FROM events WHERE ${where}`).get(...bindings) as { count: number }).count);
         if (found) db.prepare(`DELETE FROM events WHERE ${where}`).run(...bindings);
@@ -579,61 +749,85 @@ export function openOperationLog(path: string, { workers = RUNNER_DEFAULT_WORKER
       };
       // What explained an operation goes once the window passes.
       const windowCutoff = new Date(now.getTime() - LEDGER_HISTORY_MS).toISOString();
-      const trimWhere = `type NOT IN (${lasting}) AND ${whole([...keep])}`;
-      let operations = Number((db.prepare(`SELECT COUNT(DISTINCT operation_id) AS count FROM events WHERE ${trimWhere}`)
-        .get(windowCutoff, windowCutoff, ...keep) as { count: number }).count);
-      let events = remove(trimWhere, windowCutoff, windowCutoff, ...keep);
+      const trimWhere = `type NOT IN (${lasting}) AND ${whole}`;
+      // The operations this pass changed, each counted once however many of its steps touched it.
+      const touched = new Set<string>();
+      const affected = (where: string, ...bindings: (string | number)[]) => {
+        for (const row of db.prepare(`SELECT DISTINCT operation_id FROM events WHERE ${where}`).all(...bindings) as { operation_id: string }[]) touched.add(row.operation_id);
+      };
+      affected(trimWhere, windowCutoff, windowCutoff, kept);
+      let events = remove(trimWhere, windowCutoff, windowCutoff, kept);
+      // A client's own operation (a preflight, a follow) records only client traffic and is never submitted, so nothing above
+      // ever closes it: once the window passes, all of it goes, as a submitted operation's client traffic does.
+      const clientOnly = `operation_id <> '${RUNNER_CONTROL_ID}'
+        AND operation_id IN (SELECT operation_id FROM events WHERE type = 'client_operation')
+        AND operation_id NOT IN (SELECT operation_id FROM events WHERE type = 'submitted')
+        AND operation_id NOT IN (SELECT operation_id FROM events WHERE at > ?)
+        AND operation_id NOT IN (SELECT value FROM json_each(?))`;
+      affected(clientOnly, windowCutoff, kept);
+      events += remove(clientOnly, windowCutoff, kept);
       // Past the horizon the operation and its facts go too, unless another operation's surviving events still name one of its
       // commits: a hold, an integration and its settlement are read through the event that recorded them, and a commit is how
       // the two meet.
       const horizonCutoff = new Date(now.getTime() - LEDGER_FACT_MS).toISOString();
-      const candidates = new Set((db.prepare(`SELECT DISTINCT operation_id FROM events WHERE ${whole(anchored)}`)
-        .all(horizonCutoff, horizonCutoff, ...anchored) as { operation_id: string }[]).map((row) => row.operation_id));
-      const commitsOf = db.prepare(`SELECT DISTINCT json_extract(data, '$.commitId') AS commitId FROM events
-        WHERE operation_id = ? AND json_extract(data, '$.commitId') IS NOT NULL`);
+      const candidates = new Set((db.prepare(`SELECT DISTINCT operation_id FROM events WHERE ${whole}`)
+        .all(horizonCutoff, horizonCutoff, anchored) as { operation_id: string }[]).map((row) => row.operation_id));
       // A candidate goes only if nothing that survives names one of its commits, and a candidate that survives protects what
-      // it names in turn: the check repeats until no more are protected, or retries of one commit would keep each other
-      // forever while a settlement a survivor still needs was taken.
+      // it names in turn, until no more are protected; otherwise retries of one commit would keep each other forever while a
+      // settlement a survivor still needs was taken. Which operations name which commits is read in one pass over the ledger:
+      // asking per candidate scanned it once for each, which took a 40,000-operation horizon 14 minutes.
       const doomed = new Set(candidates);
-      const referenced = (operationId: string, commits: readonly string[], excluded: readonly string[]) => !commits.length ? false
-        : db.prepare(`SELECT 1 AS found FROM events WHERE operation_id <> ?
-          AND operation_id NOT IN (${excluded.length ? excluded.map(() => "?").join(",") : "''"})
-          AND json_extract(data, '$.commitId') IN (SELECT value FROM json_each(?)) LIMIT 1`)
-          .get(operationId, ...excluded, JSON.stringify(commits)) !== undefined;
-      const commitsNamed = (operationId: string) => (commitsOf.all(operationId) as { commitId: string }[]).map((row) => row.commitId);
-      for (let protectedNow = true; protectedNow;) {
-        protectedNow = false;
-        for (const operationId of [...doomed]) {
-          if (!referenced(operationId, commitsNamed(operationId), [...doomed])) continue;
-          doomed.delete(operationId);
-          protectedNow = true;
+      let naming: { operations: Map<string, string[]>; commits: Map<string, string[]> } | undefined;
+      const names = () => {
+        if (naming) return naming;
+        naming = { operations: new Map(), commits: new Map() };
+        for (const row of db.prepare(`SELECT DISTINCT operation_id, json_extract(data, '$.commitId') AS commitId FROM events
+          WHERE json_extract(data, '$.commitId') IS NOT NULL`).all() as { operation_id: string; commitId: string }[]) {
+          // Appended in place: copying each list per edge made 40,000 operations naming one commit quadratic.
+          let operations = naming.operations.get(row.commitId);
+          if (!operations) naming.operations.set(row.commitId, operations = []);
+          operations.push(row.operation_id);
+          let commits = naming.commits.get(row.operation_id);
+          if (!commits) naming.commits.set(row.operation_id, commits = []);
+          commits.push(row.commitId);
         }
+        return naming;
+      };
+      if (doomed.size) {
+        const { operations, commits } = names();
+        const reached = new Set([...commits].flatMap(([operationId, named]) => doomed.has(operationId) ? [] : named));
+        for (const commit of reached) for (const operationId of operations.get(commit) ?? [])
+          if (doomed.delete(operationId)) for (const named of commits.get(operationId) ?? []) reached.add(named);
       }
-      for (const operationId of doomed) {
-        const found = remove("operation_id = ?", operationId);
-        if (found) { operations += 1; events += found; }
-      }
-      // The runner's own control events carry no submission: keep the newest pause, resume and delivery state, and forget the
-      // rest once the horizon passes, unless a surviving operation still names the commit they settled.
+      // Whether an operation other than the runner's own record, and not forgotten here, names `commit`.
+      const survivorNames = (commit: string) => (names().operations.get(commit) ?? []).some((operationId) => operationId !== RUNNER_CONTROL_ID && !doomed.has(operationId));
+      const forgotten = JSON.stringify([...doomed]);
+      affected("operation_id IN (SELECT value FROM json_each(?))", forgotten);
+      events += remove("operation_id IN (SELECT value FROM json_each(?))", forgotten);
+      // The runner's own control events carry no submission: keep the newest pause, resume, delivery state and boat gate-VM
+      // readiness, and forget the rest once the horizon passes, unless a surviving operation still names the commit they settled.
       const newestOfType = db.prepare("SELECT seq FROM events WHERE operation_id = ? AND type = ? ORDER BY seq DESC LIMIT 1");
-      const pinned = new Set(["paused", "resumed", "build_delivery"].flatMap((type) => {
+      const pinned = new Set(["paused", "resumed", "build_delivery", "boat_readiness"].flatMap((type) => {
         const row = newestOfType.get(RUNNER_CONTROL_ID, type) as { seq: number } | undefined;
         return row ? [row.seq] : [];
       }));
       for (const row of db.prepare("SELECT MAX(seq) AS seq FROM events WHERE type = 'repository_policy' GROUP BY json_extract(data, '$.repo')").all() as { seq: number }[]) pinned.add(row.seq);
-      // An open boat circuit is live state even after its opening event ages past the history window.
+      // An open boat circuit and a machine place that is down are live state the queue reads back at start, however old the
+      // event that recorded them.
       for (const row of db.prepare("SELECT MAX(seq) AS seq FROM events WHERE type = 'boat_circuit' GROUP BY json_extract(data, '$.repo')").all() as { seq: number }[]) pinned.add(row.seq);
+      for (const row of db.prepare("SELECT MAX(seq) AS seq FROM events WHERE type = 'machine_place' GROUP BY json_extract(data, '$.name')").all() as { seq: number }[]) pinned.add(row.seq);
       for (const row of db.prepare("SELECT seq, json_extract(data, '$.commitId') AS commitId FROM events WHERE operation_id = ? AND at <= ?")
         .all(RUNNER_CONTROL_ID, horizonCutoff) as { seq: number; commitId: string | null }[]) {
         if (pinned.has(row.seq)) continue;
         // Only this settlement's own commit decides it: the control operation has recorded many, and one that a survivor
         // names must not keep every other settlement alive.
-        if (row.commitId && referenced(RUNNER_CONTROL_ID, [row.commitId], [...doomed])) continue;
+        if (row.commitId && survivorNames(row.commitId)) continue;
         events += remove("seq = ?", row.seq);
+        touched.add(RUNNER_CONTROL_ID);
       }
       if (events) { projection = undefined; for (const entry of cached) entry.clear(); }
       reclaimSpace();
-      return { events, operations };
+      return { events, operations: touched.size };
     },
     // Build's export sends only this, after every few events: it never needs the queue, its timing or the receipts (SJ-200).
     releaseState: (now = new Date()) => ({ observedAt: now.toISOString(), repositories: reportedRepositories(now) }),

@@ -144,7 +144,8 @@ export async function startRunner(options: { home?: string; env?: NodeJS.Process
       // Owning a receipt is a fact of the ledger, not of this process's connection: a runner restarted without one still
       // protects it.
       const owed = receiptsOwedTo(log);
-      log.forgetHistory(new Date(), new Set([...unfinished, ...owed]));
+      const forgotten = log.forgetHistory(new Date(), new Set([...unfinished, ...owed]));
+      if (forgotten.events) console.error(`[retention] forgot ${forgotten.events} ledger event(s) across ${forgotten.operations} operation(s)`);
       log.checkpoint();
     },
   });

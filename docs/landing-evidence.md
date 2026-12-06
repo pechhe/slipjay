@@ -508,14 +508,17 @@ submission retained at the same moment keeps its objects. Claim a failure within
 days to keep its evidence.
 
 The ledger is bounded the same way. It keeps an operation's every event for 31 days
-after its newest one; past that it forgets what only explained the work — command runs,
-stages, test reports, progress lines and client traffic — and keeps what a read across
-operations needs: the submission, its terminal result, the commit it integrated or
-published, its gate verdict, holds and settlements, an audit's head and cause, repair
-claims, Build admission and receipts, the evidence-expiry record, and its submission's
-dedupe key. An open operation, one inside the window, one whose retained source is not
-yet recorded as expired, one whose file deletion was cut short, and one whose receipts
-Build has not taken stay whole. A retained source is named only until its expiry is
+after its newest one (recording its evidence expired does not count, so that record
+extends neither the 31 days nor the year below); past that it forgets what only
+explained the work — command runs, stages, test reports, progress lines and client
+traffic — and keeps what a read across operations needs: the submission, its terminal
+result, the commit it integrated or published, its gate verdict, holds and
+settlements, an audit's head and cause, repair claims, Build admission and receipts,
+the evidence-expiry record, and its submission's dedupe key. An open operation, one
+inside the window, one whose retained source is not yet recorded as expired, one whose
+file deletion was cut short, and one whose receipts Build has not taken stay whole. A
+client's own operation, which records only client traffic and is never submitted, goes
+entirely once the 31 days pass. A retained source is named only until its expiry is
 recorded, so the scan for evidence to expire stays a month deep rather than growing
 with every submission ever. A year after its newest event, an operation and those
 lasting facts go too: past every window in which anything reads them, and the point at
@@ -523,8 +526,25 @@ which the ledger, the scans over it and its recovery cost would otherwise grow w
 the runner's age. A submission's request id is deduped while the ledger keeps its
 operation: for a year, or longer when the operation is retained below, after which a
 resubmission opens a new operation. An operation another surviving operation's facts
-name is kept, as is each repository's newest landing and everything those kept
-operations still name, whatever its age.
+name is kept, as is each repository's newest landing and what its release readers walk
+back to: its releases since the newest that shipped, its deploys to each environment
+since the newest that deployed and the newest that served, its audits since the newest
+green one, and its batch checks since the newest green one the release watchdog counts
+(each whole while none has). So are the further operations a reader looks back for: a
+promotion's three newest finished checks, for each of their commits the three newest
+finished checks of other commits, and the newest ordinary check to pass and to fail (so a
+promotion naming one of those newest checks' commits reads the same other checks past a
+year, while one naming several of them reads only the others that are kept); the staging-green commits
+a promotion may still choose (every green staging deploy the recorded landings do not
+prove behind the newest shipped commit, all of them while nothing has shipped, and the
+newest deploy of each of the 20 newest green commits); for each project an environment
+served, the newest deploy that served it and the newest that served it at a URL, which a
+rollback restores; and, while an audit failure is open, its suspect landings, from each
+failing head down to where its ancestry meets the last green audit's, with the green
+audit's ancestry down to that point so a shared ancestor is never a suspect. Everything
+those kept operations still name stays too, whatever its age. So is the runner's newest
+pause, resume, Build delivery state, boat readiness, repository policy, boat circuit and
+machine place state.
 `slipjay metrics`, `runner log` and `runner outcome` show the last 31 days in full,
 the year's facts behind them, and nothing older.
 

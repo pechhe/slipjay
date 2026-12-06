@@ -544,7 +544,8 @@ export interface OperationLog {
    * Forget what closed operations recorded: past the history window (`LEDGER_HISTORY_MS`) everything that only
    * explained them, keeping the facts a read across operations needs; past the fact horizon (`LEDGER_FACT_MS`) the
    * operation and those facts too. Open operations, ones inside the window, ones whose retained evidence has not been
-   * recorded as expired, and the ids in `keep` stay whole. Returns how much went.
+   * recorded as expired, and the ids in `keep` stay whole. A client's own operation, which is never submitted, goes
+   * entirely once the window passes. Returns how much went.
    */
   forgetHistory(now?: Date, keep?: ReadonlySet<string>): { events: number; operations: number };
   /** The operations that still name retained evidence (a source ref, or a retained command artifact): the retention pass's work. */
@@ -636,8 +637,10 @@ export type SubmitResponse = { requestId?: string; operation: Operation; reattac
  *                                                 a promotion plan reads in one answer whose size does not grow with history. `commit`
  *                                                 repeats for the candidates the plan cares about. `verifications` are `PromotionVerification`s,
  *                                                 newest first: every one of a named commit, every open one, and the newest three finished
- *                                                 (failed/verified) of others. `approved` is the release candidates (not cancelled or
- *                                                 superseded) newest first, cut at the newest release that shipped (inclusive): the
+ *                                                 (failed/verified) of others. Past a year the ledger keeps only those a lookup naming
+ *                                                 at most one of the three newest finished checks' commits needs, so a lookup naming
+ *                                                 several of them reads the newest of the others it kept. `approved` is the release
+ *                                                 candidates (not cancelled or superseded) newest first, cut at the newest release that shipped (inclusive): the
  *                                                 integration branch is linear, so an older approval is an ancestor of it and counts as shipped.
  *                                                 `stagingGreenCommits` is the newest 20 commits staging is green on, extended through the
  *                                                 newest named commit. `auditRefusal` is `promotionRefusal` of the repository's audits.

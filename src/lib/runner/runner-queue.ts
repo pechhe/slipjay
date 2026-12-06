@@ -247,7 +247,8 @@ export function createRunnerQueue(input: {
     throw new Error("Depth-two verification requires an executor with enforced combined resource limits");
   type BoatHold = { failures: number; timer?: ReturnType<typeof setTimeout>; controller?: AbortController };
   const boatHolds = new Map<string, BoatHold>();
-  for (const { event } of log.events()) if (event.type === "boat_circuit") {
+  // Only the runner's own record holds boat circuits; reading the whole ledger for them parsed every event ever kept at each start.
+  for (const { event } of log.events({ operationId: RUNNER_CONTROL_ID })) if (event.type === "boat_circuit") {
     if (event.state === "open") boatHolds.set(event.repo, { failures: 0 });
     else boatHolds.delete(event.repo);
   }
