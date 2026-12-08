@@ -39,20 +39,23 @@ attempt("unnamed", 80, "c6", "failed", { classified: gate({ failureCauses: ['app
 attempt("restart", 90, "c7", "failed", { reason: "runner restarted during fetching; land again", classified: fact("infrastructure") });
 attempt("conflict", 100, "c8", "failed", { reason: "Rebase produced conflicts; resolve them", classified: fact("conflict") });
 attempt("moved", 110, "c9", "failed", { classified: gate({ failureCauses: ["candidate or integration parent moved during verification"] }) });
+// A suite whose own tests print a moved-parent summary as a fixture, beside the cause that failed it.
+attempt("fixture", 115, "c11", "failed", { classified: gate({ failingTests: ["d.test.ts > breaks"], firstErrors: [{ test: "d.test.ts > breaks", error: "AssertionError: expected 1 to be 2" }],
+  failureCauses: ["candidate or integration parent moved during verification"] }) });
 attempt("clean", 120, "c10", "landed");
 
 test("classifies each failed landing by what the ledger shows, first matching class winning", () => {
   const report = landingFailures(rows, "acme/app", { since: at(0) });
   const classOf = Object.fromEntries(report.failures.map((failure) => [failure.operationId, failure.class]));
   assert.deepEqual(classOf, { flaky: "flake", timeout: "flake", design: "catchable", types: "catchable", defect: "gate", unnamed: "gate",
-    restart: "infrastructure", conflict: "conflict", moved: "infrastructure" });
-  assert.deepEqual(report.byClass, { flake: 2, catchable: 2, gate: 2, infrastructure: 2, conflict: 1 });
-  assert.deepEqual([report.attempts, report.landed, report.failed], [13, 4, 9]);
-  // Eight of thirteen ended attempts failed other than on a conflict.
-  assert.equal(report.failureRate, 8 / 13);
+    restart: "infrastructure", conflict: "conflict", moved: "infrastructure", fixture: "gate" });
+  assert.deepEqual(report.byClass, { flake: 2, catchable: 2, gate: 3, infrastructure: 2, conflict: 1 });
+  assert.deepEqual([report.attempts, report.landed, report.failed], [14, 4, 10]);
+  // Nine of fourteen ended attempts failed other than on a conflict.
+  assert.equal(report.failureRate, 9 / 14);
   // Only the gate failure that names no test or location, and the type check that names only an error count, not a place.
   assert.deepEqual(report.failures.filter((failure) => failure.unnamed).map((failure) => failure.operationId), ["types", "unnamed"]);
-  assert.match(formatLandingFailures(report), /flake 2, catchable 2, gate 2, infrastructure 2, conflict 1; 2 named no test or location/);
+  assert.match(formatLandingFailures(report), /flake 2, catchable 2, gate 3, infrastructure 2, conflict 1; 2 named no test or location/);
 });
 
 test("names integrity refusals by their recorded paths, including paths without extensions", () => {

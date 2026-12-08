@@ -259,4 +259,14 @@ test("a failure recorded before rule 3 is a regression only on an error that is 
 test("a stale receipt and a moved parent during verification are a moved base", () => {
   assert.equal(failureCategory({ reason: "stale receipt: reviewed aaa onto bbb, candidate merges aaa onto ccc", fact: factOf() }).kind, "moved_base");
   assert.equal(failureCategory({ reason: gateReason("diagnostics", "Error: Candidate or integration parent moved during verification"), fact: factOf() }).kind, "moved_base");
+  const moved = "candidate or integration parent moved during verification";
+  assert.equal(failureCategory({ reason: gateReason("error", `Failure cause: ${moved}`), fact: factOf({ failureCauses: [moved] }) }).kind, "moved_base");
+});
+
+test("a moved-parent cause among a check's other causes is fixture output, not a moved base", () => {
+  // A full YardSmith audit: its own tests print landing failure summaries, so every one of their causes is collected.
+  const causes = ["design lint: apps/weave/src/routes/+page.svelte:1:13 Inline style sets color", "domain: domain exited 7: regression",
+    "candidate or integration parent moved during verification", "bad: bad exited 1: no diagnostic output"];
+  const reason = gateReason("error", causes.map((cause) => `Failure cause: ${cause}`).join("\n"));
+  assert.deepEqual(failureCategory({ reason, fact: factOf({ failureCauses: causes }) }), { kind: "regression", evidence: causes[0] });
 });

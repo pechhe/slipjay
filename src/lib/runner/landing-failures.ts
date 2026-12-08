@@ -1,5 +1,6 @@
 import { repositoryKey } from "./runner-contract.ts";
 import type { ClassifiedFact, OperationEvent, StoredEvent } from "./runner-types.ts";
+import { movedBase } from "./failure-classification.ts";
 
 /**
  * Why a landing attempt failed, read across attempts (YS-1305), for someone asking whether a failure was the change's:
@@ -40,7 +41,6 @@ type Attempt = { id: string; repo: string; changeId: string; commitId: string; a
 const STATIC_CAUSE = /typecheck failed|\berror TS\d+|Formatting issues|Architecture check failed|Docs index check failed|check:[\w:-]*names\b[^\n]*exited/i;
 const STATIC_COMMAND = /\b(?:lint|format|typecheck|check:(?:design|placement|landing))\b/;
 const TIMEOUT = /\b(?:timed out in \d+ ?ms|TimeoutError|Hook timed out)\b/i;
-const MOVED = /\bparent moved during verification\b|\bpredecessor invalidated\b/i;
 /**
  * What lets an author act without the log: a location (`path:line`, `path(line,col)`; a lint report's bare `line:col  error` names no file),
  * a thrown error's message, or a rule check's named finding. The gate's own "suite failed without a named test" is none.
@@ -72,7 +72,8 @@ function classify(attempt: Attempt, landedLater: (attempt: Attempt, sameSource: 
   const migration = reason.startsWith("Migration command failed");
   if (fact?.cause === "policy") return is("catchable", firstLine(reason));
   if (fact?.cause !== "gate" && !migration) return is("infrastructure", firstLine(reason));
-  if (MOVED.test(all)) return is("infrastructure", firstLine(all.match(MOVED)![0]));
+  const moved = movedBase(reason, fact ?? {});
+  if (moved) return is("infrastructure", moved);
   if (landedLater(attempt, true)) return is("flake", `the same source landed later; ${named}`);
   const staticCheck = (fact?.failureCauses ?? []).map((cause) => STATIC_CAUSE.exec(cause)?.[0]).find(Boolean)
     ?? [...(fact?.checks ?? []).map((check) => check.command), ...fact?.command ? [fact.command] : []].find((command) => STATIC_COMMAND.test(command));

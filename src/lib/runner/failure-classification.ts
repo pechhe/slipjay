@@ -170,6 +170,20 @@ const runnerText = (reason: string): string => {
   }).join("\n");
 };
 
+/**
+ * The words in which a failure says its base moved, if it does: the runner wrote so, or the check's own causes and errors
+ * all say so (with none, its text does). A check's `Failure cause:` lines are its words, not the runner's, and a long
+ * check (a full audit) also collects summaries its own tests print as fixtures, so a moved-parent cause beside other
+ * causes or errors is one of those, not the check's verdict.
+ */
+export function movedBase(reason: string, fact: Pick<ClassifiedFact, "failureCauses" | "firstErrors">): string | undefined {
+  const runnerOwn = runnerText(reason).split("\n").filter((line) => !line.startsWith("Failure cause: ")).join("\n");
+  const claims = [...fact.failureCauses ?? [], ...(fact.firstErrors ?? []).map(({ error }) => error)];
+  if (MOVED_BASE.test(runnerOwn)) return MOVED_BASE.exec(runnerOwn)![0];
+  if (claims.length) return claims.every((claim) => MOVED_BASE.test(claim)) ? MOVED_BASE.exec(claims[0]!)![0] : undefined;
+  return MOVED_BASE.exec(reason)?.[0];
+}
+
 const firstLine = (text: string): string => clip(text.split("\n").map((line) => line.trim()).find(Boolean) ?? "");
 /**
  * Whether an error line is the failing check's own, not a logged line from elsewhere in its output. A summary written
@@ -203,7 +217,7 @@ export function failureCategory(input: { reason: string; fact: ClassifiedFact; l
   const is = (kind: FailureCategory["kind"], evidence: string): FailureCategory => ({ kind, evidence: clip(evidence) });
   if (/\bwas flaky\b/i.test(reason)) return is("flake", firstLine(reason));
   if (fact.cause === "conflict") return is("moved_base", `the rebase onto the moved integration branch conflicted: ${firstLine(reason.split("\n").slice(1).join("\n")) || firstLine(reason)}`);
-  if (MOVED_BASE.test(reason)) return is("moved_base", firstLine(reason));
+  if (movedBase(reason, fact)) return is("moved_base", firstLine(reason));
   if (INFRASTRUCTURE.test(runnerText(reason))) return is("infrastructure", firstLine(reason));
   if (fact.cause === "infrastructure" && isHostResourceExhaustion(reason, fact))
     return is("infrastructure", fact.failureCauses?.[0] ?? namedError(reason) ?? firstLine(reason));
