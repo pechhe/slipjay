@@ -41,6 +41,8 @@ export async function publishedLandingArchives(context: WorkspaceContext): Promi
   return records;
 }
 
+/** Published sources named in one revset: each is about 50 bytes and named twice, well under Linux's 128 KiB per argument. */
+const PUBLISHED_SOURCES_PER_QUERY = 500;
 /** How many changed paths a landing's own record compares before keeping the workspace: past this, keep. */
 const LANDING_COVERAGE_PATHS = 96;
 /** How many of the checkout's own commits it reads one at a time; past this it cannot vouch for the range. */
@@ -200,11 +202,17 @@ export async function workspaceCoverage(context: WorkspaceContext, workspaceName
     // repository cannot resolve, and one such revision fails the whole query: every checkout
     // here, including ones the other records prove, then reads as unlanded. `present()` keeps
     // the query alive instead, and the unresolved source proves nothing, as it should.
-    const published = [...sources].map((source) => `present(${source})`).join(" | ");
-    const inherited = await jj(cwd, ["--ignore-working-copy", "log", "-r",
-      `((${unintegrated}) | (${published})) & ::(${published})`,
-      "--no-graph", "-T", 'commit_id ++ "\\n"']);
-    const resolved = new Set(inherited.split("\n").filter(Boolean));
+    // Sources are asked about in batches: a repository with over a thousand landings names more
+    // than Linux takes in one argument (128 KiB), and jj then cannot start at all (E2BIG).
+    const resolved = new Set<string>();
+    const all = [...sources];
+    for (let start = 0; start < all.length; start += PUBLISHED_SOURCES_PER_QUERY) {
+      const published = all.slice(start, start + PUBLISHED_SOURCES_PER_QUERY).map((source) => `present(${source})`).join(" | ");
+      const inherited = await jj(cwd, ["--ignore-working-copy", "log", "-r",
+        `((${unintegrated}) | (${published})) & ::(${published})`,
+        "--no-graph", "-T", 'commit_id ++ "\\n"']);
+      for (const commit of inherited.split("\n").filter(Boolean)) resolved.add(commit);
+    }
     for (const commit of resolved) covered.add(commit);
     noteUnresolvedSources([...sources].filter((source) => !resolved.has(source)));
   }

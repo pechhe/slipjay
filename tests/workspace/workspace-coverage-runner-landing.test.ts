@@ -54,6 +54,37 @@ test("a landed record naming a revision this repository lacks proves nothing and
   }
 }, 120_000);
 
+// A repository with over a thousand landed records (YardSmith had 1,298) named every published
+// source in one revset argument, past Linux's 128 KiB limit on a single argument, so `remove` and
+// `remove --discard` of any checkout with unlanded commits failed with E2BIG before judging it.
+test("a repository with thousands of landed records still judges and removes a checkout", async () => {
+  const f = await project();
+  const repository = await realpath(jj(f.repo, ["git", "root"]));
+  const records = Array.from({ length: 3_000 }, (_, index) => {
+    const elsewhere = index.toString(16).padStart(40, "e");
+    return { path: join(landedHome(), `artifact-${index.toString(16).padStart(64, "b")}.json`), elsewhere };
+  });
+  const note = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const delivered = await landed(f, "delivered.txt");
+    const published = (await readLandingState(delivered.current.name, { readOnly: true }))?.publishedSource;
+    const covered = await seedWorkspace("covered", f.repo, { base: String(published) });
+    await Promise.all(records.map(({ path, elsewhere }) => writeFile(path, JSON.stringify({
+      version: 1, phase: "landed", workspaceName: "elsewhere", integrationBranch: "main",
+      integrationRoot: f.repo, artifactCommitId: elsewhere, coverageRepository: repository, publishedSource: elsewhere,
+    }))));
+    const context = await workspaceContext(covered.workspacePath);
+    assert.ok(context);
+    assert.equal(await workspaceCoverage(context, covered.current.name, "@", covered.workspacePath), "source-covered");
+    await removeWorkspace(f.repo, covered.current.name);
+    assert.ok(!existsSync(covered.workspacePath));
+  } finally {
+    note.mockRestore();
+    await Promise.all(records.map(({ path }) => rm(path, { force: true })));
+    await f.dispose();
+  }
+}, 120_000);
+
 test("a workspace whose landing evidence stayed on the runner is still releasable here", async () => {
   const f = await project();
   try {
