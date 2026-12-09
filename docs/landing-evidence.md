@@ -665,9 +665,13 @@ observations never enter the landing queue.
 `build.origin` and `YARDSMITH_SLIPJAY_BUILD_TOKEN` pushes its own export: at start, five seconds
 after a new ledger event (a burst goes in one pass, and an event during a pass is followed by
 another), and every 30 minutes regardless, it `POST`s pages of `/v1/metrics/events` (`{since, events, nextSeq, hasMore, observedAt, repositories}`) to
-`{origin}/api/build/runner/pipeline` with the same bearer as Forge admission. HQ owns the cursor: a
-pass opens with an empty page to learn it and follows any 409 to the cursor HQ names, so resending
-a stored page is harmless and the relay keeps no state. Each pass includes the watch snapshot's repository release summaries and observation time verbatim, including idle keepalives, so Forge can show release waits without new events. The summary counts toward the same body cap as the events. A page is read again with a lower `limit`
+`{origin}/api/build/runner/pipeline` with the same bearer as Forge admission. HQ owns the cursor:
+the relay's first pass after start opens with an empty page to learn it, and every later pass starts
+from the cursor HQ last answered (in a 200 or a 409), so a steady pass is one accepted POST. Any 409
+is followed to the cursor HQ names, so a cursor HQ moved between passes costs one rewind and resending
+a stored page is harmless. A body of 1024 bytes or more goes with `Content-Encoding: gzip`; when HQ
+refuses it with 415 or 400, the same body goes again as plain JSON, and if HQ answers that with 200 or
+409 the relay sends plain JSON for an hour before trying gzip again. Each pass includes the watch snapshot's repository release summaries and observation time verbatim, including idle keepalives, so Forge can show release waits without new events. The summary counts toward the same body cap as the events. A page is read again with a lower `limit`
 until its body fits 3 MiB. It shares nothing with the landing queue or the receipt drain; every
 read and POST is aborted after 30 seconds, and a failure is logged to the runner's stderr and
 retried at the next tick.

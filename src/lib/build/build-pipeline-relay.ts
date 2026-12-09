@@ -1,3 +1,4 @@
+import { gzipSync } from "node:zlib";
 import type { QueueSnapshot } from "../runner/runner-types.ts";
 
 /** How often the relay pushes with nothing new; HQ treats pipeline data older than three hours as stale. */
@@ -8,6 +9,10 @@ export const PIPELINE_RELAY_WAKE_DELAY_MS = 5_000;
 export const PIPELINE_RELAY_MAX_BODY_BYTES = 3 * 1024 * 1024;
 /** Each local read and each POST is aborted after this long. */
 export const PIPELINE_RELAY_TIMEOUT_MS = 30_000;
+/** A body this size or larger goes gzipped (`Content-Encoding: gzip`); a smaller one gains too little to compress. */
+export const PIPELINE_RELAY_GZIP_MIN_BYTES = 1024;
+/** How long the relay sends plain JSON after an HQ that cannot read gzip refused it, before trying gzip again. */
+export const PIPELINE_RELAY_PLAIN_FALLBACK_MS = 60 * 60 * 1000;
 const MAX_PAGE_LIMIT = 1000;
 /** Pages one pass sends at most, so a pass always ends; the next timer carries on from HQ's cursor. */
 const MAX_PAGES_PER_PASS = 200;
@@ -27,9 +32,12 @@ const cursorOf = (value: unknown): number | null => {
 
 /**
  * Pushes the runner's metrics export to HQ's `POST {origin}/api/build/runner/pipeline` on its own timer, since HQ cannot
- * reach the runner. HQ is the cursor authority: the relay holds no cursor, learns it from HQ at the start of each pass
- * and follows HQ's 409 rewinds. Nothing here touches the ledger's writers, the landing queue or the receipt drain, every
- * wait is bounded, and every failure is logged and dropped; the next timer starts over from HQ's cursor.
+ * reach the runner. HQ is the cursor authority: the relay learns HQ's cursor with an empty probe on its first pass,
+ * then starts each later pass from the cursor HQ last answered, so a steady pass is one accepted POST, and follows HQ's
+ * 409 rewinds whenever that cursor has moved. Bodies of `PIPELINE_RELAY_GZIP_MIN_BYTES` or more go gzipped; an HQ that
+ * refuses them (415 or 400, as one deployed before it read gzip does) gets the same body as plain JSON, and once it
+ * answers that (200 or 409), plain JSON for `PIPELINE_RELAY_PLAIN_FALLBACK_MS` after. Nothing here touches the ledger's writers, the landing queue or the
+ * receipt drain, every wait is bounded, and every failure is logged and dropped; the next timer starts over.
  */
 export function createPipelineRelay(options: {
   origin: string; token: string;
@@ -50,19 +58,40 @@ export function createPipelineRelay(options: {
   const log = options.log ?? ((message: string) => console.error(`pipeline relay: ${message}`));
   let timer: ReturnType<typeof setInterval> | undefined, wake: ReturnType<typeof setTimeout> | undefined, unsubscribe: (() => void) | undefined;
   let running: Promise<void> | undefined, again = false, closed = false;
+  /** HQ's cursor as it last answered; a pass starts there instead of probing, and a 409 corrects it. */
+  let hqCursor: number | undefined;
+  /** Until when bodies go as plain JSON, because HQ refused a gzipped one. */
+  let plainUntil = 0;
   const stopped = new AbortController();
   const bounded = () => AbortSignal.any([stopped.signal, AbortSignal.timeout(timeoutMs)]);
+
+  function send(body: string, gzip: boolean): Promise<Response> {
+    const headers: Record<string, string> = { "content-type": "application/json", authorization: `Bearer ${token}` };
+    if (gzip) headers["content-encoding"] = "gzip";
+    return call(url, { method: "POST", redirect: "error", signal: bounded(), body: gzip ? new Uint8Array(gzipSync(body)) : body, headers });
+  }
 
   async function post(body: string): Promise<HqAnswer> {
     let response: Response;
     try {
-      response = await call(url, { method: "POST", redirect: "error", signal: bounded(), body,
-        headers: { "content-type": "application/json", authorization: `Bearer ${token}` } });
+      const gzip = Buffer.byteLength(body) >= PIPELINE_RELAY_GZIP_MIN_BYTES && Date.now() >= plainUntil;
+      response = await send(body, gzip);
+      if (gzip && (response.status === 415 || response.status === 400)) {
+        const refused = response.status;
+        await response.body?.cancel().catch(() => {});
+        response = await send(body, false);
+        // Only an HQ that reads the same body as plain JSON could not read the gzip; a body it refuses either way, or an
+        // HQ that failed on the retry, is no reason to stop compressing.
+        if (response.status === 200 || response.status === 409) {
+          plainUntil = Date.now() + PIPELINE_RELAY_PLAIN_FALLBACK_MS;
+          log(`HQ refused a gzipped body (HTTP ${refused}); sending plain JSON for the next hour`);
+        }
+      }
     } catch (error) { return { kind: "failed", reason: (error as Error).name === "TimeoutError" ? "HQ did not answer in time" : "HQ could not be reached" }; }
     const reply = await response.json().catch(() => null);
     const cursor = cursorOf(reply);
-    if (response.status === 200 && cursor !== null) return { kind: "stored", cursor };
-    if (response.status === 409 && cursor !== null) return { kind: "rewind", cursor };
+    if (response.status === 200 && cursor !== null) return { kind: "stored", cursor: hqCursor = cursor };
+    if (response.status === 409 && cursor !== null) return { kind: "rewind", cursor: hqCursor = cursor };
     return { kind: "failed", reason: `HQ answered HTTP ${response.status}` };
   }
 
@@ -76,10 +105,13 @@ export function createPipelineRelay(options: {
     }
   }
 
-  /** One pass: ask HQ where it is with an empty page, then send pages from there until the export is caught up. */
+  /**
+   * One pass: send pages from HQ's last cursor until the export is caught up. Only a relay that has not heard HQ's
+   * cursor yet asks for it first with an empty page; starting every pass that way would cost a 409 each time.
+   */
   async function pass(): Promise<void> {
     const releaseState = options.readReleaseState?.();
-    let since = 0, rewinds = 0, probing = true;
+    let since = hqCursor ?? 0, rewinds = 0, probing = hqCursor === undefined;
     for (let pages = 0; pages < MAX_PAGES_PER_PASS && !closed;) {
       const sending = probing ? { page: { events: [], nextSeq: since, hasMore: false },
         body: JSON.stringify({ since, events: [], nextSeq: since, hasMore: false, ...releaseState }) } : await boundedPage(since, releaseState);
