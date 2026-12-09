@@ -172,7 +172,9 @@ test("git -C and jj -R are judged by the repository they target", async () => {
       `git -C ${plain} -C ../governed push`,
       `jj -R ${governed} git push`,
       `git -C ${plain} status && git push`,
-      `cd ${plain} && git push`,
+      `cd ${plain}; git push origin develop`,
+      `(cd ${plain} && git push origin develop)`,
+      `cd "$PLAIN" && git push origin develop`,
       `git -C ${root}/$X/governed push origin develop`,
       `git -C ${root}/g?verned push origin develop`,
       `git -C ${plain} --git-dir=${governed}/.git push origin develop`,
@@ -192,6 +194,49 @@ test("git -C and jj -R are judged by the repository they target", async () => {
     }
 
     assert.equal(await denied(plain, `git -C ${governed} push origin develop`), true, "a governed target is guarded from an ungoverned cwd");
+
+    // A literal `cd` in a plain `&&` chain moves the commands after it, both ways.
+    assert.equal(await denied(governed, `cd ${plain} && git push origin develop`), false, "cd out of a governed checkout");
+    assert.equal(await denied(governed, "cd ../plain && git add x && git push origin develop"), false, "relative cd");
+    assert.equal(await denied(plain, `cd ${governed} && git push origin develop`), true, "cd into a governed checkout");
+    assert.equal(await denied(plain, "cd ../governed && git status && git push origin develop"), true, "relative cd into a governed checkout");
+    assert.equal(await denied(plain, `cd ${governed}; git push origin develop`), true, "cd before ; is followed too, fail closed");
+    assert.equal(await denied(plain, `(cd ${governed}) && git push origin develop`), true, "a subshell cd is not followed soundly: fail closed");
+    assert.equal(await denied(plain, `git push origin develop && cd ${governed}`), false, "a cd after the push does not move it");
+    assert.equal(await denied(governed, `cd ${plain} && cd ../governed && git push origin develop`), true, "the last cd wins");
+    assert.equal(await denied(plain, `pushd ${governed} && git push origin develop`), true, "pushd is judged in every directory seen");
+    assert.equal(await denied(governed, `pushd ${plain} && popd && git push origin develop`), true, "popd may return to the cwd");
+    assert.equal(await denied(plain, `pushd ${governed} && pushd ${plain} && popd && git push origin develop`), true, "popd may return to any directory seen");
+    for (const command of [
+      'cd "" && git push origin develop',
+      "cd '' && git push origin develop",
+      `env cd ${plain} && git push origin develop`,
+      `cd -P ${plain} && git push origin develop`,
+      `cd ${plain} && git --git-dir=.git push origin develop`,
+      `cd ${plain} && GIT_DIR=.git git push origin develop`,
+      `HOME=${plain} && cd && git push origin develop`,
+      `export HOME=${plain} && cd ~ && git push origin develop`,
+      'cd "~" && git push origin develop',
+      'cd ~"" && git push origin develop',
+      `pushd ${plain} && pushd +1 && git push origin develop`,
+      `enable -n cd && cd ${plain} && git push origin develop`,
+      `export HO""ME=${plain} && cd && git push origin develop`,
+      `v=HO && export "\${v}ME=${plain}" && cd && git push origin develop`,
+      "cd \\~ && git push origin develop",
+    ]) assert.equal(await denied(governed, command), true, `an unreadable move or target keeps the governed cwd: ${command}`);
+    for (const command of [
+      `cd -- ${governed} && git push origin develop`,
+      `cd -P ${governed} && git push origin develop`,
+      `builtin cd ${governed} && git push origin develop`,
+      `command cd ${governed} && git push origin develop`,
+      `HOME=${governed} cd && git push origin develop`,
+      `HOME=${governed} cd ~ && git push origin develop`,
+      `CDPATH=${root} cd governed && git push origin develop`,
+      `CDPATH=${root} && cd governed && git push origin develop`,
+      `export CDPATH=${root} && cd governed && git push origin develop`,
+      `pushd ${governed} && pushd ${plain} && popd && cd ../governed && git push origin develop`,
+      `cd ${governed} && cd - && cd - && cd ../governed && git push origin develop`,
+    ]) assert.equal(await denied(plain, command), true, `a move into a governed checkout: ${command}`);
     assert.equal(await denied(plain, `git -C ${governed} push origin feature`), false, "feature branches stay pushable");
   } finally {
     await rm(root, { recursive: true, force: true });

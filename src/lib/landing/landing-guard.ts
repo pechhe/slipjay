@@ -76,13 +76,17 @@ export async function governedBranches(cwd: string): Promise<string[] | null> {
   return (await governance(cwd))?.branches ?? null;
 }
 
-/** Split a shell line into simple commands' words; quoting is honoured, expansion is not attempted. */
-export function simpleCommands(line: string): string[][] {
+/**
+ * Split a shell line into simple commands' words as written; quoting is honoured, expansion is
+ * not attempted, and a quoted empty word (`""`) is kept.
+ */
+function rawCommands(line: string): string[][] {
   const commands: string[][] = [];
   let words: string[] = [];
   let word = "";
+  let quoted = false;
   let quote: string | null = null;
-  const endWord = (): void => { if (word) words.push(word); word = ""; };
+  const endWord = (): void => { if (word || quoted) words.push(word); word = ""; quoted = false; };
   const endCommand = (): void => { endWord(); if (words.length) commands.push(words); words = []; };
   for (let i = 0; i < line.length; i += 1) {
     const char = line[i]!;
@@ -90,19 +94,29 @@ export function simpleCommands(line: string): string[][] {
       if (char === quote) quote = null;
       else if (char === "\\" && quote === '"' && i + 1 < line.length) word += line[++i];
       else word += char;
-    } else if (char === "'" || char === '"') quote = char;
+    } else if (char === "'" || char === '"') { quote = char; quoted = true; }
     else if (char === "\\" && i + 1 < line.length) word += line[++i];
     else if (char === "\n" || ";&|()`".includes(char) || (char === "$" && line[i + 1] === "(")) endCommand();
     else if (/\s/.test(char)) endWord();
     else word += char;
   }
   endCommand();
-  // Leading environment assignments and wrappers do not change what runs.
-  return commands.map((command) => {
-    let start = 0;
-    while (start < command.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(command[start]!) || ["env", "command", "exec", "sudo", "nohup", "time"].includes(command[start]!))) start += 1;
-    return command.slice(start);
-  }).filter((command) => command.length);
+  return commands;
+}
+
+/** Leading environment assignments and wrappers do not change what runs. */
+const WRAPPERS = ["env", "command", "builtin", "exec", "sudo", "nohup", "time"];
+const unwrapped = (command: string[]): string[] => {
+  let start = 0;
+  while (start < command.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(command[start]!) || WRAPPERS.includes(command[start]!))) start += 1;
+  return command.slice(start);
+};
+
+/** Split a shell line into simple commands' words; quoting is honoured, expansion is not attempted. */
+export function simpleCommands(line: string): string[][] {
+  return rawCommands(line)
+    .map((command) => unwrapped(command).filter((word) => word !== ""))
+    .filter((command) => command.length);
 }
 
 /** Global options that take a value, per program. */
@@ -202,17 +216,17 @@ const literalPath = (word: string): boolean => /^[\w./~+@%,: -]+$/.test(word) &&
 const sourcesFile = (line: string): boolean => simpleCommands(line).some(([program]) => program === "." || program === "source");
 
 /**
- * The directory a command runs against, or `cwd` when the guard cannot be sure:
+ * The directory a command runs against, or null when the guard cannot be sure:
  * git applies every `-C` before the subcommand in turn; jj takes its last `-R`
  * anywhere on the line (`-R <dir>`, `-R<dir>`, `--repository[=]<dir>`). A value
  * needing shell expansion, a git command that also names `--git-dir`,
  * `--work-tree` or a `GIT_*DIR`/`GIT_WORK_TREE` variable, and a line that sources
- * a file (which could set those) keep `cwd`: the old, closed answer.
+ * a file (which could set those) are unknown, and judged in every directory the line may reach.
  */
-function targetDirectory(name: string, args: string[], cwd: string, line: string): string {
+function targetDirectory(name: string, args: string[], cwd: string, line: string): string | null {
   const flags = TARGET[name];
   if (!flags) return cwd;
-  if (name === "git" && (/\bGIT_(?:[A-Z_]*DIR|WORK_TREE)=/.test(line) || sourcesFile(line) || args.some((arg) => /^--(?:git-dir|work-tree)(?:=|$)/.test(arg)))) return cwd;
+  if (name === "git" && (/\bGIT_(?:[A-Z_]*DIR|WORK_TREE)=/.test(line) || sourcesFile(line) || args.some((arg) => /^--(?:git-dir|work-tree)(?:=|$)/.test(arg)))) return null;
   const values: (string | undefined)[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
@@ -223,7 +237,7 @@ function targetDirectory(name: string, args: string[], cwd: string, line: string
     else if (!arg.includes("=") && VALUED[name]!.includes(arg)) i += 1;
   }
   if (!values.length) return cwd;
-  if (values.some((value) => value === undefined || !literalPath(value))) return cwd;
+  if (values.some((value) => value === undefined || !literalPath(value))) return null;
   return name === "git"
     ? values.reduce<string>((dir, value) => resolve(dir, expandHome(value!)), cwd)
     : resolve(cwd, expandHome(values.at(-1)!));
@@ -313,24 +327,116 @@ async function undescribedWork(cwd: string, target: string, integrated: string):
   return null;
 }
 
+/** Whether a line, outside quotes, uses shell syntax other than `&&` between simple commands. */
+function hasOtherSyntax(line: string): boolean {
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const char = line[i]!;
+    if (quote) {
+      if (char === quote) quote = null;
+      else if (char === "\\" && quote === '"') i += 1;
+    } else if (char === "'" || char === '"') quote = char;
+    else if (char === "\\") i += 1;
+    else if (char === "&" && line[i + 1] === "&") i += 1;
+    else if ("\n;&|()`<>".includes(char) || (char === "$" && line[i + 1] === "(")) return true;
+  }
+  return false;
+}
+
+/** Builtins that can change what a later `cd` does or where it goes. */
+const UNSETTLING = /\b(?:eval|enable|alias|function|shopt|set|unset|declare|typeset|export|local|readonly|read|printf|trap|dirs)\b/;
+
+/** The working-directory builtins `commandDirectories` follows. */
+const MOVES = new Set(["cd", "pushd", "popd"]);
+
+/**
+ * The directories each simple command of `line` may run in, in `simpleCommands` order, and every
+ * directory the line may reach. Only a plain `cd` or `cd <literal path>` moves the commands after it
+ * to one known place: no prefix, option or empty word, a `/`, `.` or `~` path when `CDPATH` is set,
+ * on a settled line (one naming no `HOME`, `CDPATH`, `$`, quoted `~`, sourced file or builtin that
+ * can change what `cd` does). In a plain `&&` chain a failed `cd` stops the chain, so the commands
+ * after it run exactly there; in any other shape (`;`, `||`, a subshell, a pipe, a redirection) the
+ * move may not have happened, so it adds the place instead. Any other move (`cd -`, `pushd`, `popd`,
+ * `cd -P <dir>`, `builtin cd <dir>`, `HOME=<dir> cd`, `cd ""`, an expanded path) may land anywhere
+ * seen so far or any place the line's words or assignments name, and is judged in all of them. The
+ * cwd stays a candidate until a plain move leaves it, so no line is judged more loosely than by its
+ * cwd alone, as the guard did before it followed `cd`, except after a plain move.
+ */
+export function commandDirectories(line: string, cwd: string): { directories: string[][]; reached: string[] } {
+  const sound = !hasOtherSyntax(line);
+  // A line that may change where `cd` goes (HOME, CDPATH, eval, a sourced file, any `$` expansion,
+  // checked in its words too so quotes and escapes cannot hide a name) or names a literal `~`
+  // (quoted or escaped, so not the home directory) has no plain moves.
+  const words = rawCommands(line).flat().join(" ");
+  const settled =
+    ![line, words].some((text) => /HOME|CDPATH|\$/.test(text) || UNSETTLING.test(text)) &&
+    !sourcesFile(line) &&
+    !/[\\"']~|~[\\"']/.test(line);
+  const directories: string[][] = [];
+  const seen = new Set([cwd]);
+  let here: string[] = [cwd];
+  const moved = (target: string): string[] => [...new Set(here.map((dir) => resolve(dir, expandHome(target))))];
+  for (const raw of rawCommands(line)) {
+    const command = unwrapped(raw).filter((word) => word !== "");
+    if (!command.length) continue;
+    directories.push(here);
+    const [program] = command;
+    if (!MOVES.has(program!)) continue;
+    const [verb, target, ...extra] = raw;
+    const relative = target !== undefined && !/^[/.~]/.test(target);
+    const plain =
+      settled &&
+      verb === "cd" &&
+      program === "cd" &&
+      extra.length === 0 &&
+      (target === undefined ||
+        target !== "" && !target.startsWith("-") && literalPath(target) && !(relative && process.env.CDPATH));
+    if (plain) {
+      const next = target === undefined ? [homedir()] : moved(target);
+      here = sound ? next : [...new Set([...here, ...next])];
+    } else {
+      const readable = (word: string): boolean => word !== "" && !word.startsWith("-") && literalPath(word);
+      const assigned = rawCommands(line)
+        .flat()
+        .filter((word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word))
+        .flatMap((word) => word.slice(word.indexOf("=") + 1).split(":"))
+        .concat((process.env.CDPATH ?? "").split(":"))
+        .filter(readable)
+        .flatMap((value) => here.map((dir) => resolve(dir, expandHome(value))));
+      const bases = [...new Set([...seen, ...here, ...assigned])];
+      const named = raw.filter((word) => !word.includes("=") && readable(word)).flatMap((word) => bases.map((dir) => resolve(dir, expandHome(word))));
+      here = [...new Set([...bases, ...named])];
+    }
+    for (const dir of here) seen.add(dir);
+  }
+  return { directories, reached: [...seen] };
+}
+
 /**
  * Claude Code hook input → a deny decision, or null to let the call proceed.
  * Each command is judged by the repository it targets: `git -C <dir>` and
- * `jj -R <dir>` name it explicitly; otherwise it is the tool call's cwd. A `cd`
- * is not followed (subshells and failed `cd`s would make that unsound), so a
- * `cd` into another repository is still judged by the cwd: fail closed.
+ * `jj -R <dir>` name it explicitly; otherwise it is the directory it runs in, which
+ * follows a plain literal `cd` through an `&&` chain. Where that cannot be known
+ * (`commandDirectories`, or a target `targetDirectory` cannot read), the command is
+ * judged in every directory it might run in, and any governed one that refuses it
+ * denies the call: fail closed.
  */
 export async function landingGuardDecision(input: unknown): Promise<HookOutput | null> {
   const hook = input as HookInput | null | undefined;
   if (hook?.tool_name !== "Bash" || typeof hook.tool_input?.command !== "string") return null;
+  const line = hook.tool_input.command;
   const cwd = hook.cwd ?? process.cwd();
-  for (const command of simpleCommands(hook.tool_input.command)) {
+  const { directories, reached } = commandDirectories(line, cwd);
+  for (const [index, command] of simpleCommands(line).entries()) {
     const [program, ...args] = command;
-    const governed = await governance(targetDirectory(program!.split("/").pop()!, args, cwd, hook.tool_input.command));
-    const bypass = governed && commandBypass(command, governed.branches, governed.release);
-    let reason = bypass;
-    if (!reason && governed && program!.split("/").pop() === "jj") reason = await orphanedWork(args, targetDirectory("jj", args, cwd, hook.tool_input.command), governed);
-    if (reason) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
+    const name = program!.split("/").pop()!;
+    const targets = new Set(directories[index]!.flatMap((dir) => targetDirectory(name, args, dir, line) ?? reached));
+    for (const target of targets) {
+      const governed = await governance(target);
+      let reason = governed && commandBypass(command, governed.branches, governed.release);
+      if (!reason && governed && name === "jj") reason = await orphanedWork(args, target, governed);
+      if (reason) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
+    }
   }
   return null;
 }
