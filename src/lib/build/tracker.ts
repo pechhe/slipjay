@@ -39,6 +39,32 @@ const CLOSED_STATUSES = new Set(["landed", "accepted", "dropped", "achieved", "s
 /** Closed: nothing is left to deliver. A `legacy` item, imported closed from GitHub, is closed whatever its status. */
 export const buildItemClosed = (item: Pick<BuildItem, "kind" | "status">): boolean => item.kind === "legacy" || CLOSED_STATUSES.has(item.status);
 
+/**
+ * Closed for run evidence (SJ-331): as above, except that a landed item is still open. Its acceptance may
+ * yet need the evidence its runs left, so only a status nothing follows releases them.
+ */
+const EVIDENCE_CLOSED_STATUSES = new Set([...CLOSED_STATUSES].filter((status) => status !== "landed"));
+export const buildItemClosedForEvidence = (item: Pick<BuildItem, "kind" | "status">): boolean => item.kind === "legacy" || EVIDENCE_CLOSED_STATUSES.has(item.status);
+
+/**
+ * When Build closed the item, for run evidence: its `closedAt` when Build records one (an import does), else
+ * the time of the status change that last took it into a closed status. Null when neither names a date.
+ */
+export function buildItemClosedAt(item: unknown): number | null {
+  const { closedAt, timeline } = item as { closedAt?: unknown; timeline?: unknown };
+  const recorded = typeof closedAt === "string" ? Date.parse(closedAt) : NaN;
+  if (Number.isFinite(recorded)) return recorded;
+  let latest: number | null = null;
+  for (const event of Array.isArray(timeline) ? timeline as Array<{ kind?: unknown; occurredAt?: unknown; detail?: unknown; reversedAt?: unknown }> : []) {
+    if (event.kind !== "status_changed" || event.reversedAt || typeof event.occurredAt !== "string" || typeof event.detail !== "string") continue;
+    let to: unknown;
+    try { to = (JSON.parse(event.detail) as { to?: unknown }).to; } catch { continue; }
+    const at = Date.parse(event.occurredAt);
+    if (typeof to === "string" && EVIDENCE_CLOSED_STATUSES.has(to) && Number.isFinite(at) && (latest === null || at > latest)) latest = at;
+  }
+  return latest;
+}
+
 /** The item, or null when Build says it does not exist; throws when Build cannot answer. */
 export async function readBuildItem(read: BuildReader, reference: { number: number } | { itemId: string }): Promise<BuildItem | null> {
   try {
@@ -73,4 +99,18 @@ export async function workItemClosed(root: string, tracker: Tracker, number: num
   const result = await run("gh", ["issue", "view", String(number), "--json", "state", "-q", ".state"], { cwd: root, timeoutMs: 20_000 });
   const state = result.code === 0 ? result.stdout.trim() : "";
   return state ? state === "CLOSED" : null;
+}
+
+/**
+ * Whether a Build item is closed for run evidence, and when Build closed it; null when its state cannot be read.
+ * Only Build answers: a GitHub number belongs to one repository, and a run's manifest does not name it.
+ */
+export async function evidenceItemState(read: BuildReader | undefined, number: number): Promise<{ closed: boolean; closedAt: number | null } | null> {
+  if (!read) return null;
+  try {
+    const item = await readBuildItem(read, { number });
+    if (!item) return null;
+    const closed = buildItemClosedForEvidence(item);
+    return { closed, closedAt: closed ? buildItemClosedAt(item) : null };
+  } catch { return null; }
 }

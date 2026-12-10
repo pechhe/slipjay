@@ -34,8 +34,8 @@ test("claims warn below the soft floor, proceed above the hard minimum, and refu
 });
 
 const row = (path: string, extra: Partial<DiskRow> = {}): DiskRow => ({ path, class: "workspace", sizeBytes: 999999, action: "remove", reason: "idle", owner: "test", ...extra });
-const pressurePlan = (rows: DiskRow[]): HostDiskPlan => ({ usagePercent: 80, freeBytes: 10, floorBytes: 40, floorPressure: true, level: "shed", rows, flags: [], ballast: null, workspaceIdleMs: 1, budgets: {}, notes: [] });
-const ops = (extra: Partial<DiskOps>): DiskOps => ({ remove: async () => {}, allocate: async () => {}, archive: async () => { throw new Error("unexpected archive"); }, evictWorkspaces: async () => ({ evicted: new Set(), failed: [] }), readManifest: async () => ({ problem: "missing" }), ...extra });
+const pressurePlan = (rows: DiskRow[]): HostDiskPlan => ({ usagePercent: 80, freeBytes: 10, floorBytes: 40, floorPressure: true, level: "shed", rows, flags: [], ballast: null, workspaceIdleMs: 1, budgets: {}, notes: [], reportOnlyRead: false });
+const ops = (extra: Partial<DiskOps>): DiskOps => ({ rejudge: async (row) => ({ row, manifest: null }), remove: async () => {}, allocate: async () => {}, archive: async () => { throw new Error("unexpected archive"); }, evictWorkspaces: async () => ({ evicted: new Set(), failed: [] }), readManifest: async () => ({ problem: "missing" }), ...extra });
 
 test("pressure uses the fixed order and stops at the measured floor, even when du promises huge savings", async () => {
   let free = 10;

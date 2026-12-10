@@ -7,7 +7,7 @@ import { stateHome } from "./workspace-paths.ts";
 import { listWorkspaces, workspaceMetadata } from "./workspace-state.ts";
 import { callerPids, describeHolders, workspaceHolders } from "./workspace-holders.ts";
 import type { ProcessWorkingDirectory } from "./workspace-holders.ts";
-import { archiveWorkspace, inventoryOf, materialDigests, readArchive, syncPath } from "./workspace-archive.ts";
+import { archiveWorkspace, inventoryOf, materialDigests, readArchive, stillArchivedState, syncPath } from "./workspace-archive.ts";
 import { finishMissingRetirement, withinWorkspaceStorage, WorkingCopyChangedError, retireWorkspace, workspaceRegistered } from "./workspace-lifecycle.ts";
 import { withWorkspaceTransaction } from "../infra/workspace-transaction.ts";
 
@@ -84,28 +84,6 @@ export async function listReleaseResults(): Promise<Array<ReleaseResult | Releas
     if (result && ["retired", "refused", "uncertain", "retiring"].includes(result.state)) results.push(result);
   }
   return results.sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""));
-}
-
-/**
- * Whether the checkout still is what the archive holds: the same commit, and the same
- * bytes, modes and links for every file outside history. Names alone would call a
- * rewritten `.env` unchanged, and a release would then delete what it never kept.
- */
-export function stillArchivedState(
-  archive: { commitId: string; inventory: string[]; inventoryDigests?: Record<string, string> },
-  current: { commitId: string; inventory: string[]; inventoryDigests?: Record<string, string> },
-): boolean {
-  if (archive.commitId !== current.commitId) return false;
-  const archived = new Set(archive.inventory);
-  const now = new Set(current.inventory);
-  if (archived.size !== now.size) return false;
-  for (const path of archived) if (!now.has(path)) return false;
-  // Names alone cannot prove the bytes are the ones preserved: fail closed instead.
-  if (!archive.inventoryDigests || !current.inventoryDigests) return false;
-  for (const path of archived) {
-    if (archive.inventoryDigests[path] !== current.inventoryDigests[path]) return false;
-  }
-  return true;
 }
 
 /**

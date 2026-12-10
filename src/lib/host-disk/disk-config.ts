@@ -37,6 +37,10 @@ export type DiskConfig = {
   runRoot: string;
   scratchRoots: ScratchRoot[];
   regenerable: string[];
+  /** SJ-331: a regenerable path's own size budget; over it the path is cleared on a healthy disk too. */
+  regenerableBudgets: Record<string, number>;
+  /** SJ-331: further paths to size and report, never to act on. A `*` in a segment matches any one directory name. */
+  measure: string[];
   issueCapBytes: number;
   /** SJ-235: an optional size budget per class; absent means no budget and today's behaviour. */
   budgets: { workspacesBytes?: number; evidenceBytes?: number };
@@ -64,6 +68,8 @@ export function defaultDiskConfig(): DiskConfig {
     runRoot: join(homedir(), "runs"),
     scratchRoots: [{ path: "/tmp", match: ["*-scratch", "ys-attack-build-*"], ttlHours: 72 }],
     regenerable: ["/tmp/node-compile-cache"],
+    regenerableBudgets: {},
+    measure: [],
     issueCapBytes: 20 * GIB,
     budgets: {},
   };
@@ -104,7 +110,7 @@ export function readDiskConfig(config: Record<string, unknown> = readMachineConf
   const raw = config.disk;
   if (raw === undefined) return defaults;
   const disk = object(raw, "disk");
-  known(disk, ["thresholds", "ballast", "runRoot", "scratchRoots", "regenerable", "issueCapBytes", "budgets", "floor", "hardMinimum"], "disk");
+  known(disk, ["thresholds", "ballast", "runRoot", "scratchRoots", "regenerable", "measure", "issueCapBytes", "budgets", "floor", "hardMinimum"], "disk");
   const result: DiskConfig = { ...defaults };
   if (disk.floor !== undefined) {
     const given = object(disk.floor, "floor");
@@ -158,7 +164,20 @@ export function readDiskConfig(config: Record<string, unknown> = readMachineConf
   }
   if (disk.regenerable !== undefined) {
     if (!Array.isArray(disk.regenerable)) fail("regenerable must be an array of absolute paths");
-    result.regenerable = disk.regenerable.map((path, index) => absolutePath(path, `regenerable[${index}]`));
+    result.regenerableBudgets = {};
+    // An entry is a path, or `{ path, budgetBytes }` for one that is also cleared when it outgrows its budget.
+    result.regenerable = disk.regenerable.map((entry, index) => {
+      const name = `regenerable[${index}]`;
+      if (!isObject(entry)) return absolutePath(entry, name);
+      known(entry, ["path", "budgetBytes"], name);
+      const path = absolutePath(entry.path, `${name}.path`);
+      result.regenerableBudgets[path] = number(entry.budgetBytes, `${name}.budgetBytes`, { min: 1, max: 2 ** 50, integer: true });
+      return path;
+    });
+  }
+  if (disk.measure !== undefined) {
+    if (!Array.isArray(disk.measure)) fail("measure must be an array of absolute paths");
+    result.measure = disk.measure.map((path, index) => absolutePath(path, `measure[${index}]`));
   }
   if (disk.issueCapBytes !== undefined) result.issueCapBytes = number(disk.issueCapBytes, "issueCapBytes", { min: 1, max: 2 ** 50, integer: true });
   if (disk.budgets !== undefined) {
@@ -169,9 +188,8 @@ export function readDiskConfig(config: Record<string, unknown> = readMachineConf
       if (given[key] !== undefined) result.budgets[key] = number(given[key], `budgets.${key}`, { min: 1, max: 2 ** 50, integer: true });
     }
   }
-  // Evidence is never removed by age or pressure, except over an evidence budget (SJ-235: then a closed, unpinned,
-  // unheld directory is archived and pruned before its expiry, oldest first, until the class is under budget). So nothing else may be allowed to remove it: no scratch root,
-  // regenerable path or ballast may equal, contain or sit inside the run root.
+  // Evidence is never removed by age, pressure or a budget: only its own rules release it. So nothing else may be
+  // allowed to remove it: no scratch root, regenerable path or ballast may equal, contain or sit inside the run root.
   const nested = (a: string, b: string): boolean => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
   for (const [name, path] of [
     ...result.scratchRoots.map((root, index) => [`scratchRoots[${index}].path`, root.path] as const),
@@ -180,5 +198,7 @@ export function readDiskConfig(config: Record<string, unknown> = readMachineConf
   ]) {
     if (nested(path, result.runRoot)) fail(`${name} (${path}) must not equal, contain or lie inside runRoot (${result.runRoot}): evidence is never removed by age or pressure`);
   }
+  // A regenerable path is deleted whole, so it names one directory: only a measured path may hold a `*`.
+  for (const [index, path] of result.regenerable.entries()) if (path.includes("*")) fail(`regenerable[${index}] (${path}) must name one path, without a *`);
   return result;
 }

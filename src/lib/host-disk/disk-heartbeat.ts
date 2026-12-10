@@ -1,4 +1,5 @@
 import type { OperationStoreReport } from "./operation-stores.ts";
+import type { Growth } from "./disk-growth.ts";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { stateHome } from "../workspace/workspace-paths.ts";
@@ -14,7 +15,7 @@ export async function readHeartbeatWarning(now: number): Promise<string | null> 
   const record = await readFile(diskHeartbeatPath(), "utf8").then((text) => JSON.parse(text) as { at?: unknown }).catch(() => null);
   return heartbeatWarning(record?.at, now);
 }
-export async function writeDiskHeartbeat(record: { at: number; freeBytes?: number; floorBytes: number; level: string; failures: number; operationStores?: OperationStoreReport[] }): Promise<void> {
+export async function writeDiskHeartbeat(record: { at: number; freeBytes?: number; floorBytes: number; level: string; failures: number; operationStores?: OperationStoreReport[]; growth?: Growth[] }): Promise<void> {
   await mkdir(stateHome(), { recursive: true, mode: 0o700 });
   await writeWorkspaceJson(diskHeartbeatPath(), record);
 }

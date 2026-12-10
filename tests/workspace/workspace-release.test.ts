@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "vite-plus/test";
 import { project } from "../support/workspace-project.ts";
 import { createWorkspace } from "../../src/lib/workspace/workspace-create.ts";
-import { readReleaseResult, releaseWorkspace, stillArchivedState } from "../../src/lib/workspace/workspace-release.ts";
-import { archiveWorkspace, restoreArchive } from "../../src/lib/workspace/workspace-archive.ts";
+import { readReleaseResult, releaseWorkspace } from "../../src/lib/workspace/workspace-release.ts";
+import { archiveWorkspace, listArchives, restoreArchive, stillArchivedState } from "../../src/lib/workspace/workspace-archive.ts";
 import { jj } from "../../src/lib/infra/workspace-jj.ts";
 
 async function checkoutWithWork(f: Awaited<ReturnType<typeof project>>, task: string) {
@@ -302,4 +302,63 @@ test("a resumed thread finds an unfinished release by its path", async () => {
   assert.equal(found?.state, "uncertain");
   assert.equal(found?.operationId, "op-by-path");
   assert.equal(await latestReleaseFor("/nowhere/at/all"), null);
+});
+
+/** SJ-331: on peach-box one workspace was released 257 times by disk-pressure passes, and archived 257 times. */
+test("releases that archive a workspace and then cannot retire it write one archive while it is unchanged", async () => {
+  const f = await project({ ignore: ".t3/\n", policy: { evidencePaths: [".t3/review"] } });
+  const created = await createWorkspace("release-repeated", f.repo);
+  const root = created.workspacePath;
+  // More evidence than a retirement preserves: every release archives the checkout, then refuses to remove it.
+  await mkdir(join(root, ".t3", "review"), { recursive: true });
+  await writeFile(join(root, ".t3", "review", "big.bin"), "");
+  await truncate(join(root, ".t3", "review", "big.bin"), 65 * 1024 * 1024);
+  await writeFile(join(root, ".t3", "tool"), "a downloaded tool\n");
+  const mine = async () => (await listArchives()).filter((archive) => archive.workspacePath === root);
+  const release = async (operationId: string) => {
+    const result = await releaseWorkspace(root, { operationId });
+    assert.equal(result.state, "refused", JSON.stringify(result));
+    assert.match((result as { reason: string }).reason, /65 MiB of evidence under evidencePaths, more than the 64 MiB retirement preserves/);
+  };
+  for (const pass of ["disk-1", "disk-2", "disk-3"]) await release(pass);
+  const [only, ...rest] = await mine();
+  assert.deepEqual(rest, [], "three refused releases, one archive");
+  assert.equal(existsSync(root), true);
+
+  // A file that changes between passes is archived again: the newest archive always holds the checkout as it is.
+  await writeFile(join(root, ".t3", "tool"), "a newer tool\n");
+  await release("disk-4");
+  await release("disk-5");
+  const archives = await mine();
+  assert.equal(archives.length, 2);
+  const restored = await restoreArchive(archives[1]!.id, { name: "release-repeated-restored" });
+  assert.ok("workspacePath" in restored, JSON.stringify(restored));
+  assert.equal(await readFile(join(restored.workspacePath, ".t3", "tool"), "utf8"), "a newer tool\n");
+  const first = await restoreArchive(only!.id, { name: "release-repeated-first" });
+  assert.ok("workspacePath" in first, JSON.stringify(first));
+  assert.equal(await readFile(join(first.workspacePath, ".t3", "tool"), "utf8"), "a downloaded tool\n");
+});
+
+test("two workspaces holding the same files outside history store that payload once, and both restore", async () => {
+  const f = await project({ ignore: ".t3/\n" });
+  const when = new Date("2026-12-01T00:00:00Z");
+  const withTool = async (task: string) => {
+    const created = await createWorkspace(task, f.repo);
+    await mkdir(join(created.workspacePath, ".t3"));
+    await writeFile(join(created.workspacePath, ".t3", "tool"), "the same downloaded tool\n");
+    for (const path of [join(created.workspacePath, ".t3", "tool"), join(created.workspacePath, ".t3")]) await utimes(path, when, when);
+    const archived = await archiveWorkspace(created.workspacePath, { reason: "test" });
+    assert.ok("archive" in archived, JSON.stringify(archived));
+    return archived.archive;
+  };
+  const [one, two] = [await withTool("same-payload-one"), await withTool("same-payload-two")];
+  assert.notEqual(one.id, two.id);
+  assert.equal(one.payload!.sha256, two.payload!.sha256);
+  const [a, b] = [await stat(one.payload!.file), await stat(two.payload!.file)];
+  assert.equal(a.ino, b.ino, "one copy on disk under both archives' names");
+  for (const [archive, name] of [[one, "same-payload-one-back"], [two, "same-payload-two-back"]] as const) {
+    const restored = await restoreArchive(archive.id, { name });
+    assert.ok("workspacePath" in restored, JSON.stringify(restored));
+    assert.equal(await readFile(join(restored.workspacePath, ".t3", "tool"), "utf8"), "the same downloaded tool\n");
+  }
 });

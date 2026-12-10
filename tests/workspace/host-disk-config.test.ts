@@ -35,9 +35,21 @@ test("a malformed disk key fails loudly", () => {
     { runRoot: "/data/runs", scratchRoots: [{ path: "/data", match: ["*"], ttlHours: 1 }] },
     { runRoot: "/data/runs", scratchRoots: [{ path: "/data/runs/x", match: ["*"], ttlHours: 1 }] },
     { runRoot: "/data/runs", regenerable: ["/data/runs/y"] }, { runRoot: "/data/runs", ballast: { path: "/data/runs/ballast" } },
+    { runRoot: "/data/runs", regenerable: [{ path: "/data/runs/y", budgetBytes: 5 }] },
+    { regenerable: [{ path: "/c" }] }, { regenerable: [{ path: "/c", budgetBytes: 0 }] }, { regenerable: [{ path: "/c", budgetBytes: 5, other: 1 }] },
+    // A regenerable path is deleted whole, so it names one directory; only a measured path may hold a `*`.
+    { regenerable: ["/srv/*/target"] }, { measure: "/srv" }, { measure: ["relative"] }, { measure: ["/"] },
   ]) {
     assert.throws(() => readDiskConfig({ disk }), /disk in .*config\.json/, JSON.stringify(disk));
   }
+});
+
+test("a regenerable path may carry its own budget, and further paths may be named to measure", () => {
+  const config = readDiskConfig({ disk: { regenerable: ["/tmp/a", { path: "~/.cache/tool", budgetBytes: 5 * GIB }], measure: ["~/.t3", "~/projects/*/target"] } });
+  assert.deepEqual(config.regenerable, ["/tmp/a", join(homedir(), ".cache", "tool")]);
+  assert.deepEqual(config.regenerableBudgets, { [join(homedir(), ".cache", "tool")]: 5 * GIB });
+  assert.deepEqual(config.measure, [join(homedir(), ".t3"), join(homedir(), "projects", "*", "target")]);
+  assert.deepEqual([readDiskConfig({}).regenerableBudgets, readDiskConfig({}).measure], [{}, []]);
 });
 
 test("levels follow the thresholds", () => {

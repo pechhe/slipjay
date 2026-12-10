@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "vite-plus/test";
@@ -52,4 +52,25 @@ test("an unreadable measurement is not cached, and a corrupt cache file is ignor
     result = 7;
     assert.equal(await sizeOf("/a"), 7);
   } finally { done(); }
+});
+
+test("a directory removed and made again at the same path is measured anew, never given the old one's size", async () => {
+  const { file, done } = fixture();
+  const path = join(mkdtempSync(join(tmpdir(), "size-cache-dir-")), "run");
+  try {
+    let size: number | null = 900;
+    const sizeOf = () => cachedSizeOf(async () => size, file, { now: () => 0, ttlMs: 1000 });
+    mkdirSync(path);
+    assert.equal(await sizeOf()(path), 900);
+    size = 5;
+    assert.equal(await sizeOf()(path), 900, "the same directory keeps its cached size inside the window");
+    rmSync(path, { recursive: true });
+    mkdirSync(path);
+    assert.equal(await sizeOf()(path), 5, "the directory now at that path is its own");
+    // Nor is the old size a fallback when the new directory cannot be measured.
+    rmSync(path, { recursive: true });
+    mkdirSync(path);
+    size = null;
+    assert.equal(await sizeOf()(path), null);
+  } finally { done(); rmSync(join(path, ".."), { recursive: true, force: true }); }
 });

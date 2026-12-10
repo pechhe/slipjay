@@ -1,12 +1,11 @@
 import { readBuildThroughRunner, runnerLocation } from "../lib/runner/runner-client.ts";
 import { hostDisk } from "../lib/host-disk/host-disk.ts";
 import type { HostDiskOutcome } from "../lib/host-disk/host-disk.ts";
-import { ROUTINE_KEEP } from "../lib/host-disk/disk-plan.ts";
+import { REPORT_ONLY_CLASSES, ROUTINE_KEEP } from "../lib/host-disk/disk-plan.ts";
 
-const REPORT_ONLY = new Set(["docker-volume", "loop-image", "unexplained"]);
 const USAGE = "Usage: slipjay disk [--plan] [--json]";
 
-/** The reader `prune --empty` uses, so an Issue counts as closed the same way. */
+/** The reader `prune --empty` uses. The disk pass reads the same items, but for run evidence a landed one is still open. */
 export const diskReadBuild = () => runnerLocation() ? (action: Parameters<typeof readBuildThroughRunner>[0], input: Parameters<typeof readBuildThroughRunner>[1]) => readBuildThroughRunner(action, input) : undefined;
 
 /** The tab-separated lines of a finished pass: what was done, and what was kept with a guard's reason. */
@@ -16,7 +15,7 @@ export function diskLines(outcome: Exclude<HostDiskOutcome, { state: "busy" }>, 
   const quiet = !all && outcome.level === "ok";
   for (const row of outcome.results) {
     // Report-only rows (Docker volumes, loop images, unexplained space) are shown in a plan or on a host past ok.
-    if (quiet && REPORT_ONLY.has(row.class)) continue;
+    if (quiet && REPORT_ONLY_CLASSES.has(row.class)) continue;
     const taken = row.outcome !== "kept";
     if (!all && !taken && (row.action === "keep" && (row.class === "workspace" || ROUTINE_KEEP.test(row.reason)))) continue;
     const mb = (row.sizeBytes / 1024 / 1024).toFixed(1);
@@ -25,6 +24,8 @@ export function diskLines(outcome: Exclude<HostDiskOutcome, { state: "busy" }>, 
     lines.push(`${all ? row.action : row.outcome}\t${row.class}\t${mb} MB\t${row.owner ?? "-"}\t${row.path}\t${row.detail}${holding}`);
   }
   for (const note of outcome.notes) if (!quiet || /WARNING|CRITICAL/.test(note)) lines.push(`disk\t${note}`);
+  if (!quiet && outcome.explainedPercent !== undefined) lines.push(`disk\tnamed rows explain ${outcome.explainedPercent}% of used space`);
+  if (!quiet) for (const row of outcome.growth) lines.push(`grew\t${row.class}\t+${(row.grewBytes / 1024 / 1024).toFixed(1)} MB since ${row.since}\t${row.path}`);
   if (all || outcome.floorPressure) lines.push(`disk\tfree ${outcome.freeBytes ?? "unknown"} bytes; floor ${outcome.floorBytes ?? "unknown"} bytes`);
   // A class over its budget is one line, after the pass for an applying run: what is still over and, for workspaces, what claimed checkouts hold.
   for (const [name, budget] of Object.entries(outcome.budgets)) {

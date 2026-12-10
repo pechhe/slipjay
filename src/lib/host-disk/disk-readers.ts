@@ -5,7 +5,8 @@
 import { stat } from "node:fs/promises";
 import { run } from "../infra/workspace-jj.ts";
 
-export type DockerVolume = { name: string; sizeBytes: number; containers: string[] };
+/** `path` is where a local volume's files are on the host, so a row that already counts that directory is not counted again. */
+export type DockerVolume = { name: string; sizeBytes: number; containers: string[]; path?: string | null };
 export type LoopImage = { backingFile: string; mount: string | null; hostBytes: number; filesystemBytes: number | null };
 
 const UNITS: Record<string, number> = { b: 1, kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12, kib: 1024, mib: 1024 ** 2, gib: 1024 ** 3, tib: 1024 ** 4 };
@@ -30,7 +31,12 @@ export async function readDockerVolumes(): Promise<DockerVolume[] | null> {
       for (const volume of String(container.Mounts ?? "").split(",").filter(Boolean)) users.set(volume, [...users.get(volume) ?? [], String(container.Names ?? container.ID)]);
     }
     const volumes = ((JSON.parse(df.stdout) as { Volumes?: Array<Record<string, unknown>> }).Volumes ?? []);
-    return volumes.map((volume) => ({ name: String(volume.Name), sizeBytes: parseDockerSize(volume.Size) ?? 0, containers: users.get(String(volume.Name)) ?? [] }));
+    const listed = await run("docker", ["volume", "ls", "--format", "json"], { timeoutMs: 60_000 }).catch(() => null);
+    const paths = new Map<string, string>();
+    for (const volume of listed?.code === 0 ? jsonLines(listed.stdout) : []) {
+      if (typeof volume.Mountpoint === "string" && volume.Mountpoint.startsWith("/")) paths.set(String(volume.Name), volume.Mountpoint);
+    }
+    return volumes.map((volume) => ({ name: String(volume.Name), sizeBytes: parseDockerSize(volume.Size) ?? 0, containers: users.get(String(volume.Name)) ?? [], path: paths.get(String(volume.Name)) ?? null }));
   } catch { return null; }
 }
 

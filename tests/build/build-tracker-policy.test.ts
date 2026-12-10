@@ -4,7 +4,7 @@ import { parseExecutionPolicy } from "../../src/lib/policy/execution-policy.ts";
 import { commitIssue, withIssueTrailer } from "../../src/lib/build/issue-references.ts";
 import { buildRoute } from "../../src/lib/build/build-admission.ts";
 import { buildLandingHandoff, buildSessionFrom } from "../../src/lib/build/build-handoff.ts";
-import { BuildRefusal, buildItemClosed, trackerOf, workItemClosed, workItemTitle } from "../../src/lib/build/tracker.ts";
+import { BuildRefusal, buildItemClosed, buildItemClosedForEvidence, evidenceItemState, trackerOf, workItemClosed, workItemTitle } from "../../src/lib/build/tracker.ts";
 import type { BuildItem, BuildReader } from "../../src/lib/build/tracker.ts";
 import { item, SESSION } from "./fixtures/build-tracker-fixture.ts";
 
@@ -63,6 +63,34 @@ test("a Build item is closed once nothing is left to deliver, and a legacy item 
   assert.equal(await workItemClosed("/unused", "build", 8, read), null);
   assert.equal(await workItemClosed("/unused", "build", 6), null);
   assert.equal(await workItemTitle("/unused", "build", 6), null);
+});
+
+test("for run evidence a landed item is still open, while prune --empty's reading keeps calling it closed", async () => {
+  for (const status of ["accepted", "dropped", "achieved", "superseded", "imported_closed"]) assert.equal(buildItemClosedForEvidence({ kind: "spec", status }), true, status);
+  for (const status of ["landed", "inbox", "shaping", "ready", "in_progress"]) assert.equal(buildItemClosedForEvidence({ kind: "spec", status }), false, status);
+  assert.equal(buildItemClosedForEvidence({ kind: "legacy", status: "ready" }), true);
+
+  const change = (occurredAt: string, to: string, extra: Record<string, unknown> = {}) => ({ kind: "status_changed", occurredAt, detail: JSON.stringify({ from: "ready", to }), ...extra });
+  const { read } = build([
+    item({ number: 5, status: "landed" }),
+    { ...item({ number: 6, status: "accepted" }), closedAt: null, timeline: [change("2026-12-01T10:00:00Z", "landed"), change("2026-12-03T10:00:00Z", "accepted"), { kind: "edited", occurredAt: "2026-12-09T10:00:00Z", detail: "{}" }] } as BuildItem,
+    { ...item({ number: 7, status: "imported_closed" }), closedAt: "2026-10-13T17:46:55.000Z", timeline: [] } as BuildItem,
+    // Reopened and closed again: the close that stands is the last one, and a reversed change is not one.
+    { ...item({ number: 8, status: "dropped" }), timeline: [change("2026-11-01T00:00:00Z", "accepted"), change("2026-11-05T00:00:00Z", "ready"), change("2026-11-20T00:00:00Z", "dropped"), change("2026-11-25T00:00:00Z", "accepted", { reversedAt: "2026-11-25T01:00:00Z" })] } as BuildItem,
+    item({ number: 9, status: "accepted" }),
+  ]);
+  // The same landed item: closed for `prune --empty`, open for the evidence its acceptance may still need.
+  assert.equal(await workItemClosed("/unused", "forge", 5, read), true);
+  assert.deepEqual(await evidenceItemState(read, 5), { closed: false, closedAt: null });
+  assert.deepEqual(await evidenceItemState(read, 6), { closed: true, closedAt: Date.parse("2026-12-03T10:00:00Z") });
+  assert.deepEqual(await evidenceItemState(read, 7), { closed: true, closedAt: Date.parse("2026-10-13T17:46:55.000Z") });
+  assert.deepEqual(await evidenceItemState(read, 8), { closed: true, closedAt: Date.parse("2026-11-20T00:00:00Z") });
+  // Closed, but Build names no date: the caller keeps what it cannot date.
+  assert.deepEqual(await evidenceItemState(read, 9), { closed: true, closedAt: null });
+  // Unknown, never guessed: a missing item, a reader that throws, or no reader at all.
+  assert.equal(await evidenceItemState(read, 99), null);
+  assert.equal(await evidenceItemState(async () => { throw new Error("runner down"); }, 5), null);
+  assert.equal(await evidenceItemState(undefined, 5), null);
 });
 
 test("Build's 503 for an unknown item is its refusal; any other 503 is no answer", async () => {
