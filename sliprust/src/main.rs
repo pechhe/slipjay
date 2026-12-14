@@ -50,7 +50,7 @@ fn print_usage() {
         "sliprust — tiny local Git merge-queue runner\n\
          \n\
          Commands:\n\
-           sliprust land [--repo DIR] [--remote NAME] [--branch BRANCH] [--no-wait] [--timeout SECS]\n\
+           sliprust land [--repo DIR] [--remote NAME] [--into BRANCH] [--no-wait] [--timeout SECS]\n\
            sliprust status <ID> [--repo DIR] [--remote NAME]\n\
            sliprust queue [--repo DIR] [--remote NAME]\n\
            sliprust runner [--state-root DIR] [--once] [--poll-ms MS] [--check-timeout SECS] [--repo URL[#BRANCH]]...\n\
@@ -97,7 +97,14 @@ fn cmd_land(args: &[String]) -> Result<ExitCode, String> {
     let repo = PathBuf::from(flag_val(args, "--repo")?.unwrap_or_else(|| ".".to_string()));
     let policy = RepoPolicy::load_from_worktree(&repo)?;
     let remote = flag_val(args, "--remote")?.unwrap_or(policy.remote);
-    let branch = flag_val(args, "--branch")?.unwrap_or(policy.integration_branch);
+    let default_branch = policy.integration_branch;
+    let target_branch = match flag_val(args, "--into")? {
+        Some(b) => b,
+        None => flag_val(args, "--branch")?.unwrap_or_else(|| default_branch.clone()),
+    };
+    if !runner::is_safe_branch(&target_branch) {
+        return Err(format!("invalid target branch '{target_branch}'"));
+    }
     let no_wait = has_flag(args, "--no-wait");
     let timeout_secs: u64 = flag_val(args, "--timeout")?
         .map(|s| s.parse().map_err(|_| format!("invalid --timeout '{s}'")))
@@ -111,12 +118,13 @@ fn cmd_land(args: &[String]) -> Result<ExitCode, String> {
     }
 
     let head = git::ok(Some(&repo), &["rev-parse", "HEAD"])?;
-    git::ok(Some(&repo), &["fetch", "--no-tags", "--quiet", &remote, &branch])?;
+    git::ok(Some(&repo), &["fetch", "--no-tags", "--quiet", &remote, &target_branch])?;
     let remote_tip = git::ok(Some(&repo), &["rev-parse", "FETCH_HEAD"])?;
     if git::is_ancestor(&repo, &head, &remote_tip)? {
         let out = Json::object()
             .with("ok", true)
             .with("outcome", "already_landed")
+            .with("branch", &target_branch)
             .with("commit", &head)
             .with("baseSha", &remote_tip);
         println!("{}", out.dump());
@@ -124,8 +132,8 @@ fn cmd_land(args: &[String]) -> Result<ExitCode, String> {
     }
 
     let id = runner::generate_queue_id()?;
-    let queue_ref = format!("{head}:refs/sliprust/queue/{id}");
-    git::ok(Some(&repo), &["push", &remote, &queue_ref])?;
+    let remote_queue_ref = runner::format_queue_ref(&id, &target_branch, &default_branch);
+    git::ok(Some(&repo), &["push", &remote, &format!("{head}:{remote_queue_ref}")])?;
 
     if no_wait {
         let out = Json::object()
@@ -133,7 +141,7 @@ fn cmd_land(args: &[String]) -> Result<ExitCode, String> {
             .with("outcome", "queued")
             .with("id", &id)
             .with("commit", &head)
-            .with("branch", &branch);
+            .with("branch", &target_branch);
         println!("{}", out.dump());
         return Ok(ExitCode::SUCCESS);
     }
@@ -169,9 +177,13 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
         let ok = Json::parse(&body).ok().and_then(|j| j.bool("ok")).unwrap_or(false);
         return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
-    let queued = git::ls_remote(Some(&repo), &remote, &format!("refs/sliprust/queue/{id}"))?;
-    if !queued.is_empty() {
-        let out = Json::object().with("ok", true).with("outcome", "queued").with("id", id);
+    let queued = git::ls_remote(Some(&repo), &remote, "refs/sliprust/queue/*")?;
+    if let Some((_, full_ref)) = queued
+        .into_iter()
+        .find(|(_, r)| runner::parse_queue_ref(r, &policy.integration_branch).is_some_and(|(parsed_id, _)| parsed_id == *id))
+    {
+        let (_, branch) = runner::parse_queue_ref(&full_ref, &policy.integration_branch).unwrap();
+        let out = Json::object().with("ok", true).with("outcome", "queued").with("id", id).with("branch", branch);
         println!("{}", out.dump());
         return Ok(ExitCode::SUCCESS);
     }
@@ -187,9 +199,9 @@ fn cmd_queue(args: &[String]) -> Result<ExitCode, String> {
     let queued = git::ls_remote(Some(&repo), &remote, "refs/sliprust/queue/*")?;
     let items: Vec<Json> = queued
         .into_iter()
-        .map(|(sha, r)| {
-            let id = r.strip_prefix("refs/sliprust/queue/").unwrap_or(&r).to_string();
-            Json::object().with("id", id).with("commit", sha)
+        .filter_map(|(sha, r)| {
+            let (id, branch) = runner::parse_queue_ref(&r, &policy.integration_branch)?;
+            Some(Json::object().with("id", id).with("branch", branch).with("commit", sha))
         })
         .collect();
     println!("{}", Json::object().with("ok", true).with("queued", items).dump());

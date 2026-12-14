@@ -486,3 +486,96 @@ fn light_landing_paths_warm_cache_gc_and_deploy_tag_work_end_to_end() {
     assert!(!merged_wt.exists(), "clean merged worktree must be removed by gc");
     assert!(unmerged_wt.exists(), "unmerged worktree must be preserved by gc");
 }
+
+#[test]
+fn group_branch_land_into_and_promote_to_main() {
+    let w = World::new(Some(
+        r#"{
+  "version": 1,
+  "integrationBranch": "main",
+  "remote": "origin",
+  "requiredLandingVerification": [
+    { "executable": "sh", "args": ["-c", "test ! -f forbidden.txt"] }
+  ]
+}"#,
+    ));
+
+    // Group lead creates group/arc-1 on origin.
+    let group_wt = w.clone_worktree("group-lead");
+    git(&group_wt, &["checkout", "-b", "group/arc-1"]);
+    git(&group_wt, &["push", "origin", "group/arc-1"]);
+
+    // Two child specs branch from group/arc-1 and land via --into group/arc-1.
+    let spec1 = w.clone_worktree("spec-1");
+    git(&spec1, &["fetch", "origin", "group/arc-1"]);
+    git(&spec1, &["checkout", "-b", "spec-1", "origin/group/arc-1"]);
+    fs::write(spec1.join("spec1.txt"), "from spec 1\n").unwrap();
+    commit_all(&spec1, "Spec 1");
+
+    let spec2 = w.clone_worktree("spec-2");
+    git(&spec2, &["fetch", "origin", "group/arc-1"]);
+    git(&spec2, &["checkout", "-b", "spec-2", "origin/group/arc-1"]);
+    fs::write(spec2.join("spec2.txt"), "from spec 2\n").unwrap();
+    commit_all(&spec2, "Spec 2");
+
+    // A third spec tries to violate main's policy while landing into group/arc-1 — must still fail!
+    let bad_spec = w.clone_worktree("spec-bad");
+    git(&bad_spec, &["fetch", "origin", "group/arc-1"]);
+    git(&bad_spec, &["checkout", "-b", "spec-bad", "origin/group/arc-1"]);
+    fs::write(bad_spec.join("forbidden.txt"), "nope\n").unwrap();
+    commit_all(&bad_spec, "Bad spec");
+
+    let (c1, q1) = w.cli(&["land", "--repo", &spec1.to_string_lossy(), "--into", "group/arc-1", "--no-wait"]);
+    assert_eq!(c1, 0, "{}", q1.dump());
+    assert_eq!(q1.str("branch"), Some("group/arc-1"));
+    let id1 = q1.str("id").unwrap().to_string();
+
+    let (c2, q2) = w.cli(&["land", "--repo", &spec2.to_string_lossy(), "--into", "group/arc-1", "--no-wait"]);
+    assert_eq!(c2, 0, "{}", q2.dump());
+    let id2 = q2.str("id").unwrap().to_string();
+
+    let (cb, qb) = w.cli(&["land", "--repo", &bad_spec.to_string_lossy(), "--into", "group/arc-1", "--no-wait"]);
+    assert_eq!(cb, 0, "{}", qb.dump());
+    let idb = qb.str("id").unwrap().to_string();
+
+    // Status sees queued --into items before runner runs.
+    let (sc, st) = w.cli(&["status", &id1, "--repo", &spec1.to_string_lossy()]);
+    assert_eq!(sc, 0, "{}", st.dump());
+    assert_eq!(st.str("outcome"), Some("queued"));
+    assert_eq!(st.str("branch"), Some("group/arc-1"));
+
+    // Runner lands spec1 + spec2 onto group/arc-1, rejects bad_spec, without touching main.
+    let main_before = w.remote_tip();
+    let handled = runner::drain_repo(&w.repo_entry(), &w.runner_opts(30)).unwrap();
+    assert_eq!(handled, 3);
+    assert_eq!(main_before, w.remote_tip(), "landing --into group/arc-1 must not touch main");
+
+    let (_, r1) = w.cli(&["status", &id1, "--repo", &spec1.to_string_lossy()]);
+    let (_, r2) = w.cli(&["status", &id2, "--repo", &spec2.to_string_lossy()]);
+    let (rcb, rb) = w.cli(&["status", &idb, "--repo", &bad_spec.to_string_lossy()]);
+    assert_eq!(r1.str("outcome"), Some("published"));
+    assert_eq!(r1.str("branch"), Some("group/arc-1"));
+    assert_eq!(r2.str("outcome"), Some("published"));
+    assert_eq!(r2.str("branch"), Some("group/arc-1"));
+    assert_ne!(rcb, 0);
+    assert_eq!(rb.str("outcome"), Some("failed"));
+
+    // Group lead pulls both specs and lands the whole group onto main.
+    git(&group_wt, &["pull", "--ff-only", "origin", "group/arc-1"]);
+    assert!(group_wt.join("spec1.txt").is_file());
+    assert!(group_wt.join("spec2.txt").is_file());
+
+    let (cg, qg) = w.cli(&["land", "--repo", &group_wt.to_string_lossy(), "--no-wait"]);
+    assert_eq!(cg, 0, "{}", qg.dump());
+    let idg = qg.str("id").unwrap().to_string();
+
+    assert_eq!(runner::drain_repo(&w.repo_entry(), &w.runner_opts(30)).unwrap(), 1);
+    let (_, rg) = w.cli(&["status", &idg, "--repo", &group_wt.to_string_lossy()]);
+    assert_eq!(rg.str("outcome"), Some("published"));
+    assert_eq!(rg.str("branch"), Some("main"));
+
+    let files = git(&w.remote, &["ls-tree", "--name-only", "refs/heads/main"]);
+    assert!(files.contains("spec1.txt"), "{files}");
+    assert!(files.contains("spec2.txt"), "{files}");
+    assert!(!files.contains("forbidden.txt"), "{files}");
+}

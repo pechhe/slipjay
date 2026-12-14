@@ -27,8 +27,11 @@ sliprust runner --once
 ## Agent usage (from any machine with Git push access)
 
 ```sh
-sliprust land                # queue HEAD and wait for local checks + push to main
-sliprust land --no-wait      # queue HEAD and return the queue ID immediately
-sliprust status <id>         # check queued / published / conflict / failed result
-sliprust queue               # list currently queued items on origin
+sliprust land                        # queue HEAD and wait for local checks + push to main
+sliprust land --into group/<arc>     # queue HEAD onto a shared Group integration branch
+sliprust land --no-wait              # queue HEAD and return the queue ID immediately
+sliprust status <id>                 # check queued / published / conflict / failed result
+sliprust queue                       # list currently queued items on origin
+sliprust gc [--dry-run]              # remove clean merged/untouched worktrees & prune idle caches
+sliprust deploy [--env production]   # run slipjay.json deploy scripts from origin/main & update tag
 ```

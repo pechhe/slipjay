@@ -35,6 +35,17 @@
         "test:landing"
       ],
       "concurrent": true
+    },
+    {
+      "executable": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "sliprust/Cargo.toml",
+        "--locked",
+        "--offline"
+      ],
+      "concurrent": true
     }
   ],
   "spares": 4,

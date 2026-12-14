@@ -75,13 +75,13 @@ pub fn ls_remote(dir: Option<&Path>, remote: &str, pattern: &str) -> Result<Vec<
 }
 
 /// Creates a lightweight orphan commit on the empty tree whose message carries payload JSON,
-/// then pushes it to refs/sliprust/result/<id> (and optionally deletes refs/sliprust/queue/<id>).
+/// then pushes it to refs/sliprust/result/<id> (and optionally deletes the queue ref).
 pub fn push_result_and_dequeue(
     mirror: &Path,
     url: &str,
     id: &str,
     payload: &str,
-    delete_queue: bool,
+    delete_queue_ref: Option<&str>,
 ) -> Result<(), String> {
     let empty_tree = ok(Some(mirror), &["hash-object", "-t", "tree", "-w", "--stdin"])?;
     let commit = ok(
@@ -96,8 +96,8 @@ pub fn push_result_and_dequeue(
         ],
     )?;
     let result_ref = format!("{commit}:refs/sliprust/result/{id}");
-    if delete_queue {
-        let del_ref = format!(":refs/sliprust/queue/{id}");
+    if let Some(qref) = delete_queue_ref {
+        let del_ref = format!(":{qref}");
         let atomic = run(Some(mirror), &["push", "--atomic", url, &result_ref, &del_ref])?;
         if atomic.ok() {
             return Ok(());
