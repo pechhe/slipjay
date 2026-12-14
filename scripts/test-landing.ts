@@ -9,7 +9,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SHA = /^[0-9a-f]{40}$/;
 const CODE = /\.[cm]?[jt]sx?$/;
 const GLOBAL = /^(?:package\.json|bun\.lockb?|bunfig\.toml|tsconfig[^/]*\.json|vite[^/]*\.[cm]?[jt]s|slipjay\.json|tests\/quarantine\.json)/;
-const HARMLESS = /^(?:docs\/|(?:README|CHANGELOG|GLOSSARY|AGENTS)\.md$|\.gitignore$)/;
+// No TypeScript test reads native/: the native lane (scripts/test-native.ts) builds and tests it for every candidate.
+const HARMLESS = /^(?:docs\/|native\/|(?:README|CHANGELOG|GLOSSARY|AGENTS)\.md$|\.gitignore$)/;
 const TEST_FILE = /^(?:tests|scripts)\/.*\.test\.ts$/;
 const validPath = (file: string) => !!file && !path.isAbsolute(file) && !file.split("/").includes("..") && !/[\n\r\t]/.test(file);
 const deletedTestFile = (file: string) => validPath(file) && TEST_FILE.test(file);
@@ -411,6 +412,8 @@ export function landingCommands(plan: LandingTests, quarantine: Quarantine[], re
   }
   const runtimes = RUNTIME_TESTS.filter((file) => !excluded.has(file));
   if (runtimes.length) commands.push({ suite: "runtimes", command: ["bun", "test", ...runtimes, ...(reportDir ? ["--reporter=junit", `--reporter-outfile=${path.join(reportDir, "bun-junit.xml")}`] : [])], ...(reportDir ? { report: { format: "bun-junit" as const, path: "bun-junit.xml", suite: "runtimes", cwd: "." } } : {}) });
+  // The native Rust client and runner: always built and tested, whatever the selection, and failing without a toolchain.
+  commands.push({ suite: "native", command: ["bun", "scripts/test-native.ts"] });
   return commands;
 }
 if (import.meta.main) {

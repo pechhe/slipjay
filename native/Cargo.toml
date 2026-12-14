@@ -1,0 +1,24 @@
+[package]
+name = "slipjay-native"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "Native Git-only SlipJay client and runner (SJ-ARC-01 first proof)."
+
+# Standard library only: the landing gate builds offline, with no registry.
+[dependencies]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "slipjay-native"
+path = "src/bin/slipjay-native.rs"
+
+[[bin]]
+name = "slipjay-native-runner"
+path = "src/bin/slipjay-native-runner.rs"
+
+[lints.rust]
+unsafe_code = "forbid"

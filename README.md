@@ -33,6 +33,7 @@ the full contracts, including configuration, refusal conditions and recovery.
   and the [candidate Bun runtime](docs/runner.md#candidate-bun-runtime).
 - **Deploy, reset or audit:** [Deploys](docs/deployments.md#deploys),
   [Reset](docs/deployments.md#reset), or [Audit](docs/deployments.md#audit).
+- **Work on the native Rust client and runner:** [Native client and runner](docs/native.md).
 - **Consume evidence or integrate a host:** [landing evidence](docs/landing-evidence.md),
   [Watching the runner](#watching-the-runner), and [Library](#library).
 

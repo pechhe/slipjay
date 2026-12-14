@@ -119,7 +119,7 @@ test("untraceable changes fail closed; docs select no Vitest suites", () => {
   for (const file of ["src/deleted.ts", "tests/runner/fixtures/pipeline/gone.json", "docs/gone.md", "scripts/gone.ts", "tsconfig.json"]) assert.equal(selectLandingTests([], [file]).kind, "complete", file);
   const docs = selectLandingTests(["README.md", "docs/usage.md"], []);
   assert.equal(docs.kind, "none");
-  assert.deepEqual(landingCommands(docs, []).map((entry) => entry.suite), ["runtimes"]);
+  assert.deepEqual(landingCommands(docs, []).map((entry) => entry.suite), ["runtimes", "native"]);
 });
 
 test("a deleted test file selects nothing; a deleted non-test file still fails closed", () => {
@@ -127,7 +127,7 @@ test("a deleted test file selects nothing; a deleted non-test file still fails c
     for (const changed of [[], [deleted]]) {
       const plan = selectLandingTests(changed, [deleted]);
       assert.equal(plan.kind, "none", `${changed.length} changed, ${deleted} deleted`);
-      assert.deepEqual(landingCommands(plan, []).map((entry) => entry.suite), ["runtimes"]);
+      assert.deepEqual(landingCommands(plan, []).map((entry) => entry.suite), ["runtimes", "native"]);
     }
   }
   const deletedTest = "tests/runner/gone.test.ts";
@@ -280,9 +280,11 @@ test("gate writes opt-in manifest, tolerates missing reports and preserves test 
       { format: "bun-junit", path: "bun-junit.xml", suite: "runtimes", cwd: "." },
     ] });
     const commands = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+    // Each run is Vitest, the runtime lane, then the native lane, which reports nothing.
+    assert.deepEqual(commands.map((command) => command[0] === "scripts/test-native.ts"), [false, false, true, false, false, true]);
     assert.ok(!commands[0]!.some((arg) => arg.includes("reporter")));
-    assert.ok(commands[2]!.includes("--reporter=default") && commands[2]!.includes("--reporter=json"));
-    assert.ok(commands[3]!.includes("--reporter=junit"));
+    assert.ok(commands[3]!.includes("--reporter=default") && commands[3]!.includes("--reporter=json"));
+    assert.ok(commands[4]!.includes("--reporter=junit"));
     assert.equal(invoke(true, 7).status, 7, "test command status remains authoritative");
     assert.equal(invoke(true, 0, log).status, 0, "unavailable report directory does not break tests");
     rmSync(log, { force: true });
@@ -291,6 +293,7 @@ test("gate writes opt-in manifest, tolerates missing reports and preserves test 
     assert.deepEqual(audit[0]!.slice(0, 3), ["vp", "test", "run"], "the audit runs the complete suite");
     assert.ok(!audit[0]!.includes("--exclude"), "quarantined tests stay in the audit");
     assert.ok(audit[0]!.includes("--reporter=json") && audit[1]!.includes("--reporter=junit"));
+    assert.deepEqual(audit[2], ["scripts/test-native.ts"], "the audit runs the native lane");
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 });
 
