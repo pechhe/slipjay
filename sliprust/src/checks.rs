@@ -25,15 +25,17 @@ pub struct CheckFailure {
 pub fn run_all(
     worktree: &Path,
     steps: &[CheckStep],
-    timeout: Duration,
+    default_timeout: Duration,
     base_sha: &str,
     candidate_sha: &str,
+    cargo_target_dir: Option<&Path>,
 ) -> Result<(), CheckFailure> {
     let mut i = 0;
     while i < steps.len() {
         if !steps[i].concurrent {
             let cancel = AtomicBool::new(false);
-            run_one(worktree, &steps[i], timeout, base_sha, candidate_sha, &cancel)?;
+            let step_timeout = steps[i].timeout_ms.map(Duration::from_millis).unwrap_or(default_timeout);
+            run_one(worktree, &steps[i], step_timeout, base_sha, candidate_sha, cargo_target_dir, &cancel)?;
             i += 1;
             continue;
         }
@@ -48,8 +50,9 @@ pub fn run_all(
                 .iter()
                 .map(|step| {
                     let cancel_ref = &cancel;
+                    let step_timeout = step.timeout_ms.map(Duration::from_millis).unwrap_or(default_timeout);
                     scope.spawn(move || {
-                        let res = run_one(worktree, step, timeout, base_sha, candidate_sha, cancel_ref);
+                        let res = run_one(worktree, step, step_timeout, base_sha, candidate_sha, cargo_target_dir, cancel_ref);
                         if res.is_err() {
                             cancel_ref.store(true, Ordering::SeqCst);
                         }
@@ -84,6 +87,7 @@ fn run_one(
     timeout: Duration,
     base_sha: &str,
     candidate_sha: &str,
+    cargo_target_dir: Option<&Path>,
     cancel: &AtomicBool,
 ) -> Result<(), CheckFailure> {
     let mut cmd = Command::new(&step.executable);
@@ -97,6 +101,11 @@ fn run_one(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    if let Some(target_dir) = cargo_target_dir
+        && std::env::var_os("CARGO_TARGET_DIR").is_none()
+    {
+        cmd.env("CARGO_TARGET_DIR", target_dir);
+    }
 
     let mut child = cmd.spawn().map_err(|e| CheckFailure {
         step: step.label(),

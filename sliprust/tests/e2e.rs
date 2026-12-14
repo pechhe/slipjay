@@ -428,3 +428,61 @@ fn blocking_land_waits_for_live_runner_and_concurrent_wave_fast_cancels() {
     assert_eq!(status.int("exitCode"), Some(3));
     assert!(status.str("output").unwrap_or("").contains("fast-boom"));
 }
+
+#[test]
+fn light_landing_paths_warm_cache_gc_and_deploy_tag_work_end_to_end() {
+    let cfg = r#"{
+      "lightLandingPaths": ["docs/"],
+      "requiredLandingVerification": [
+        { "executable": "sh", "args": ["-c", "echo should-not-run-on-docs >&2; exit 9"] }
+      ],
+      "deployments": {
+        "version": 1,
+        "environments": {
+          "production": {
+            "preflight": { "executable": "sh", "args": ["-c", "test -f docs/note.md"] },
+            "projects": [
+              { "name": "app", "command": { "executable": "sh", "args": ["-c", "echo deployed-ok"] } }
+            ]
+          }
+        }
+      }
+    }"#;
+    let w = World::new(Some(cfg));
+    let wt = w.clone_worktree("agent-docs");
+    fs::create_dir_all(wt.join("docs")).unwrap();
+    fs::write(wt.join("docs/note.md"), "hello docs
+").unwrap();
+    commit_all(&wt, "Docs only change");
+
+    // 1. Docs-only change skips the failing heavy check via lightLandingPaths!
+    let (_, q) = w.cli(&["land", "--repo", &wt.to_string_lossy(), "--no-wait"]);
+    let id = q.str("id").unwrap().to_string();
+    runner::drain_repo(&w.repo_entry(), &w.runner_opts(30)).unwrap();
+    let (scode, status) = w.cli(&["status", &id, "--repo", &wt.to_string_lossy()]);
+    assert_eq!(scode, 0, "{}", status.dump());
+    assert_eq!(status.str("outcome"), Some("published"));
+    assert_eq!(status.bool("lightLanding"), Some(true));
+
+    // 2. Deploy runs preflight + project command and pushes deployed/production tag to remote!
+    let (dcode, deploy_out) = w.cli(&["deploy", "--repo", &wt.to_string_lossy(), "--env", "production"]);
+    assert_eq!(dcode, 0, "{}", deploy_out.dump());
+    let tip = w.remote_tip();
+    assert_eq!(deploy_out.str("commit"), Some(tip.as_str()));
+    assert_eq!(git(&w.remote, &["rev-parse", "refs/tags/deployed/production"]), tip);
+
+    // 3. GC removes a clean already-merged secondary worktree and keeps an unmerged one!
+    let merged_wt = w.dir.join("wt-merged");
+    let unmerged_wt = w.dir.join("wt-unmerged");
+    git(&wt, &["fetch", "origin", "main"]);
+    git(&wt, &["worktree", "add", "-b", "done-branch", &merged_wt.to_string_lossy(), "origin/main"]);
+    git(&wt, &["worktree", "add", "-b", "wip-branch", &unmerged_wt.to_string_lossy(), "origin/main"]);
+    fs::write(unmerged_wt.join("wip.txt"), "not merged yet
+").unwrap();
+    commit_all(&unmerged_wt, "WIP commit");
+
+    let (gcode, gc_out) = w.cli(&["gc", "--repo", &wt.to_string_lossy()]);
+    assert_eq!(gcode, 0, "{}", gc_out.dump());
+    assert!(!merged_wt.exists(), "clean merged worktree must be removed by gc");
+    assert!(unmerged_wt.exists(), "unmerged worktree must be preserved by gc");
+}

@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 use sliprust::config::{RepoEntry, RepoPolicy, default_state_root, load_repos, sanitize_name, save_repos};
+use sliprust::deploy::{self, DeployOptions};
+use sliprust::gc::{self, GcOptions};
 use sliprust::git;
 use sliprust::json::Json;
 use sliprust::runner::{self, RunnerOptions};
@@ -33,6 +35,8 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
         "queue" => cmd_queue(rest),
         "runner" => cmd_runner(rest),
         "repo" => cmd_repo(rest),
+        "gc" => cmd_gc(rest),
+        "deploy" => cmd_deploy(rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(ExitCode::SUCCESS)
@@ -52,7 +56,9 @@ fn print_usage() {
            sliprust runner [--state-root DIR] [--once] [--poll-ms MS] [--check-timeout SECS] [--repo URL[#BRANCH]]...\n\
            sliprust repo add <URL> [--name NAME] [--branch BRANCH] [--state-root DIR]\n\
            sliprust repo list [--state-root DIR]\n\
-           sliprust repo remove <NAME> [--state-root DIR]"
+           sliprust repo remove <NAME> [--state-root DIR]\n\
+           sliprust gc [--repo DIR] [--remote NAME] [--branch BRANCH] [--prune-cache-days N] [--dry-run]\n\
+           sliprust deploy [--repo DIR] [--env NAME] [--commit SHA] [--tag TAG] [--dry-run]"
     );
 }
 
@@ -287,4 +293,35 @@ fn cmd_repo(args: &[String]) -> Result<ExitCode, String> {
         }
         other => Err(format!("unknown repo subcommand '{other}'")),
     }
+}
+
+fn cmd_gc(args: &[String]) -> Result<ExitCode, String> {
+    let repo = PathBuf::from(flag_val(args, "--repo")?.unwrap_or_else(|| ".".to_string()));
+    let policy = RepoPolicy::load_from_worktree(&repo)?;
+    let remote = flag_val(args, "--remote")?.unwrap_or(policy.remote);
+    let branch = flag_val(args, "--branch")?.unwrap_or(policy.integration_branch);
+    let prune_cache_days = match flag_val(args, "--prune-cache-days")? {
+        Some(v) if v == "none" || v == "off" => None,
+        Some(v) => Some(v.parse().map_err(|_| format!("invalid --prune-cache-days '{v}'"))?),
+        None => Some(2),
+    };
+    let dry_run = has_flag(args, "--dry-run");
+    let out = gc::run(&GcOptions { repo, remote, branch, prune_cache_days, dry_run })?;
+    println!("{}", out.dump());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_deploy(args: &[String]) -> Result<ExitCode, String> {
+    let repo = PathBuf::from(flag_val(args, "--repo")?.unwrap_or_else(|| ".".to_string()));
+    let policy = RepoPolicy::load_from_worktree(&repo)?;
+    let remote = flag_val(args, "--remote")?.unwrap_or(policy.remote);
+    let branch = flag_val(args, "--branch")?.unwrap_or(policy.integration_branch);
+    let env_name = flag_val(args, "--env")?.unwrap_or_else(|| "production".to_string());
+    let commit = flag_val(args, "--commit")?;
+    let tag_name = flag_val(args, "--tag")?;
+    let state_root = flag_val(args, "--state-root")?.map(PathBuf::from).unwrap_or_else(default_state_root);
+    let dry_run = has_flag(args, "--dry-run");
+    let out = deploy::run(&DeployOptions { repo, remote, branch, env_name, commit, tag_name, state_root, dry_run })?;
+    println!("{}", out.dump());
+    Ok(ExitCode::SUCCESS)
 }

@@ -161,7 +161,7 @@ fn process_item(repo: &RepoEntry, id: &str, queued_sha: &str, opts: &RunnerOptio
             _ => RepoPolicy::default(),
         };
 
-        let worktree = reset_scratch_worktree(&mirror, &opts.state_root, &repo.name, queued_sha)?;
+        let worktree = prepare_warm_worktree(&mirror, &opts.state_root, &repo.name, queued_sha)?;
 
         let rebase = git::run(
             Some(&worktree),
@@ -177,7 +177,6 @@ fn process_item(repo: &RepoEntry, id: &str, queued_sha: &str, opts: &RunnerOptio
                 .map(|o| o.stdout.trim().to_string())
                 .unwrap_or_default();
             let _ = git::run(Some(&worktree), &["rebase", "--abort"]);
-            cleanup_scratch_worktree(&mirror, &worktree);
             let res = Json::object()
                 .with("ok", false)
                 .with("outcome", "conflict")
@@ -193,7 +192,6 @@ fn process_item(repo: &RepoEntry, id: &str, queued_sha: &str, opts: &RunnerOptio
 
         let candidate_sha = git::ok(Some(&worktree), &["rev-parse", "HEAD"])?;
         if candidate_sha == base_sha {
-            cleanup_scratch_worktree(&mirror, &worktree);
             let res = Json::object()
                 .with("ok", true)
                 .with("outcome", "published")
@@ -207,14 +205,19 @@ fn process_item(repo: &RepoEntry, id: &str, queued_sha: &str, opts: &RunnerOptio
             return Ok(());
         }
 
-        if let Err(failure) = checks::run_all(
-            &worktree,
-            &policy.checks,
-            opts.check_timeout,
-            &base_sha,
-            &candidate_sha,
-        ) {
-            cleanup_scratch_worktree(&mirror, &worktree);
+        // Light landing path bypass (e.g. docs-only edits when configured in slipjay.json).
+        let is_light = is_light_landing(&worktree, &base_sha, &candidate_sha, &policy.light_landing_paths)?;
+        let cargo_target = opts.state_root.join("cargo-target").join(&repo.name);
+        if !is_light
+            && let Err(failure) = checks::run_all(
+                &worktree,
+                &policy.checks,
+                opts.check_timeout,
+                &base_sha,
+                &candidate_sha,
+                Some(&cargo_target),
+            )
+        {
             let res = Json::object()
                 .with("ok", false)
                 .with("outcome", "failed")
@@ -240,7 +243,6 @@ fn process_item(repo: &RepoEntry, id: &str, queued_sha: &str, opts: &RunnerOptio
             Some(&worktree),
             &["push", &repo.url, &lease, &format!("{candidate_sha}:refs/heads/{branch}")],
         )?;
-        cleanup_scratch_worktree(&mirror, &worktree);
 
         if push.ok() {
             let res = Json::object()
@@ -249,6 +251,7 @@ fn process_item(repo: &RepoEntry, id: &str, queued_sha: &str, opts: &RunnerOptio
                 .with("id", id)
                 .with("landedSha", &candidate_sha)
                 .with("baseSha", &base_sha)
+                .with("lightLanding", is_light)
                 .with("attempts", attempt)
                 .with("durationMs", started.elapsed().as_millis() as u64);
             git::push_result_and_dequeue(&mirror, &repo.url, id, &res.dump(), true)?;
@@ -277,11 +280,26 @@ fn process_item(repo: &RepoEntry, id: &str, queued_sha: &str, opts: &RunnerOptio
     }
 }
 
-fn reset_scratch_worktree(mirror: &Path, state_root: &Path, name: &str, commit: &str) -> Result<PathBuf, String> {
+/// Keeps one warm scratch worktree per repo across runs so gitignored dependency caches
+/// (node_modules, .svelte-kit, .build) stay hot while tracked & untracked files are reset cleanly.
+fn prepare_warm_worktree(mirror: &Path, state_root: &Path, name: &str, commit: &str) -> Result<PathBuf, String> {
     let work_dir = state_root.join("work");
     fs::create_dir_all(&work_dir).map_err(|e| format!("creating work dir: {e}"))?;
     let worktree = work_dir.join(name);
-    cleanup_scratch_worktree(mirror, &worktree);
+    if worktree.join(".git").exists() {
+        let _ = git::run(Some(&worktree), &["rebase", "--abort"]);
+        let _ = git::run(Some(&worktree), &["merge", "--abort"]);
+        if git::run(Some(&worktree), &["checkout", "--detach", "--force", commit])
+            .is_ok_and(|o| o.ok())
+            && git::run(Some(&worktree), &["reset", "--hard", commit]).is_ok_and(|o| o.ok())
+            && git::run(Some(&worktree), &["clean", "-fd"]).is_ok_and(|o| o.ok())
+        {
+            return Ok(worktree);
+        }
+    }
+    let _ = git::run(Some(mirror), &["worktree", "remove", "--force", &worktree.to_string_lossy()]);
+    let _ = fs::remove_dir_all(&worktree);
+    let _ = git::run(Some(mirror), &["worktree", "prune"]);
     git::ok(
         Some(mirror),
         &["worktree", "add", "--detach", "--force", &worktree.to_string_lossy(), commit],
@@ -289,10 +307,21 @@ fn reset_scratch_worktree(mirror: &Path, state_root: &Path, name: &str, commit: 
     Ok(worktree)
 }
 
-fn cleanup_scratch_worktree(mirror: &Path, worktree: &Path) {
-    let _ = git::run(Some(mirror), &["worktree", "remove", "--force", &worktree.to_string_lossy()]);
-    let _ = fs::remove_dir_all(worktree);
-    let _ = git::run(Some(mirror), &["worktree", "prune"]);
+fn is_light_landing(worktree: &Path, base: &str, candidate: &str, prefixes: &[String]) -> Result<bool, String> {
+    if prefixes.is_empty() {
+        return Ok(false);
+    }
+    let diff = git::ok(Some(worktree), &["diff", "--name-only", &format!("{base}..{candidate}")])?;
+    let files: Vec<&str> = diff.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if files.is_empty() {
+        return Ok(false);
+    }
+    Ok(files.iter().all(|f| {
+        prefixes.iter().any(|p| {
+            let trimmed = p.trim_end_matches('/');
+            *f == trimmed || f.starts_with(&format!("{trimmed}/"))
+        })
+    }))
 }
 
 fn inflight_path(state_root: &Path, name: &str) -> PathBuf {

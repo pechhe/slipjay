@@ -1,0 +1,6 @@
+[Unit]
+Description=sliprust daily worktree and cache garbage collection
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for r in %h/Engineering/yardsmith %h/Engineering/slipjay; do [ -d "$r/.git" ] && %h/.local/bin/sliprust gc --repo "$r" || true; done'

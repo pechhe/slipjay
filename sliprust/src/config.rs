@@ -1,4 +1,4 @@
-//! Reads slipjay.json (verification steps + branch/remote defaults) and ~/.sliprust/repos.json.
+//! Reads slipjay.json (verification steps, lightLandingPaths, deployments) and ~/.sliprust/repos.json.
 
 use crate::json::Json;
 use std::fs;
@@ -10,6 +10,7 @@ pub struct CheckStep {
     pub args: Vec<String>,
     pub concurrent: bool,
     pub stop_on_failure: bool,
+    pub timeout_ms: Option<u64>,
 }
 
 impl CheckStep {
@@ -23,10 +24,30 @@ impl CheckStep {
 }
 
 #[derive(Clone, Debug)]
+pub struct DeployProject {
+    pub name: String,
+    pub command: Option<CheckStep>,
+    pub health_check: Option<CheckStep>,
+    pub activate: Option<CheckStep>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeployEnv {
+    pub timeout_ms: Option<u64>,
+    pub prebuild: Option<CheckStep>,
+    pub preflight: Option<CheckStep>,
+    pub migrations_verify: Option<CheckStep>,
+    pub migrations_apply: Option<CheckStep>,
+    pub projects: Vec<DeployProject>,
+}
+
+#[derive(Clone, Debug)]
 pub struct RepoPolicy {
     pub integration_branch: String,
     pub remote: String,
+    pub light_landing_paths: Vec<String>,
     pub checks: Vec<CheckStep>,
+    pub raw: Json,
 }
 
 impl Default for RepoPolicy {
@@ -34,9 +55,34 @@ impl Default for RepoPolicy {
         Self {
             integration_branch: "main".to_string(),
             remote: "origin".to_string(),
+            light_landing_paths: Vec::new(),
             checks: Vec::new(),
+            raw: Json::object(),
         }
     }
+}
+
+fn parse_step(item: &Json, ctx: &str) -> Result<CheckStep, String> {
+    let executable = item
+        .str("executable")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("{ctx} missing executable"))?
+        .to_string();
+    let args = match item.array("args") {
+        Some(arr) => arr
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{ctx}.args must be strings"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
+    let concurrent = item.bool("concurrent").unwrap_or(false);
+    let stop_on_failure = item.bool("stopOnFailure").unwrap_or(false);
+    let timeout_ms = item.int("timeoutMs").and_then(|v| u64::try_from(v).ok()).filter(|&v| v > 0);
+    Ok(CheckStep { executable, args, concurrent, stop_on_failure, timeout_ms })
 }
 
 impl RepoPolicy {
@@ -52,31 +98,55 @@ impl RepoPolicy {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("origin")
             .to_string();
+        let light_landing_paths = root
+            .array("lightLandingPaths")
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut checks = Vec::new();
         if let Some(items) = root.array("requiredLandingVerification") {
             for (idx, item) in items.iter().enumerate() {
-                let executable = item
-                    .str("executable")
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| format!("requiredLandingVerification[{idx}] missing executable"))?
-                    .to_string();
-                let args = match item.array("args") {
-                    Some(arr) => arr
-                        .iter()
-                        .map(|v| {
-                            v.as_str()
-                                .map(str::to_string)
-                                .ok_or_else(|| format!("requiredLandingVerification[{idx}].args must be strings"))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                    None => Vec::new(),
-                };
-                let concurrent = item.bool("concurrent").unwrap_or(false);
-                let stop_on_failure = item.bool("stopOnFailure").unwrap_or(false);
-                checks.push(CheckStep { executable, args, concurrent, stop_on_failure });
+                checks.push(parse_step(item, &format!("requiredLandingVerification[{idx}]"))?);
             }
         }
-        Ok(Self { integration_branch, remote, checks })
+        Ok(Self { integration_branch, remote, light_landing_paths, checks, raw: root })
+    }
+
+    pub fn deploy_env(&self, env_name: &str) -> Result<DeployEnv, String> {
+        let Some(env) = self
+            .raw
+            .get("deployments")
+            .and_then(|d| d.get("environments"))
+            .and_then(|e| e.get(env_name))
+        else {
+            return Err(format!("slipjay.json has no deployments.environments.{env_name}"));
+        };
+        let timeout_ms = env.int("timeoutMs").and_then(|v| u64::try_from(v).ok()).filter(|&v| v > 0);
+        let opt_step = |val: Option<&Json>, ctx: &str| -> Result<Option<CheckStep>, String> {
+            match val {
+                Some(v) if !v.is_null() => Ok(Some(parse_step(v, ctx)?)),
+                _ => Ok(None),
+            }
+        };
+        let prebuild = opt_step(env.get("prebuild"), "prebuild")?;
+        let preflight = opt_step(env.get("preflight"), "preflight")?;
+        let migrations_verify = opt_step(env.get("migrations").and_then(|m| m.get("verify")), "migrations.verify")?;
+        let migrations_apply = opt_step(env.get("migrations").and_then(|m| m.get("apply")), "migrations.apply")?;
+        let mut projects = Vec::new();
+        if let Some(arr) = env.array("projects") {
+            for (idx, p) in arr.iter().enumerate() {
+                let name = p.str("name").unwrap_or("project").to_string();
+                let command = opt_step(p.get("command"), &format!("projects[{idx}].command"))?;
+                let health_check = opt_step(p.get("healthCheck"), &format!("projects[{idx}].healthCheck"))?;
+                let activate = opt_step(p.get("activate"), &format!("projects[{idx}].activate"))?;
+                projects.push(DeployProject { name, command, health_check, activate });
+            }
+        }
+        Ok(DeployEnv { timeout_ms, prebuild, preflight, migrations_verify, migrations_apply, projects })
     }
 
     pub fn load_from_worktree(repo: &Path) -> Result<Self, String> {
