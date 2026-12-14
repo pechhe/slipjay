@@ -1,0 +1,13 @@
+[Unit]
+Description=sliprust tiny local Git merge-queue runner
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sliprust runner
+Restart=on-failure
+RestartSec=3
+Environment=PATH=%h/.local/bin:%h/.bun/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,12 @@
+[package]
+name = "sliprust"
+version = "0.1.0"
+edition = "2024"
+description = "Tiny, zero-dependency local Git merge-queue runner"
+
+[[bin]]
+name = "sliprust"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
