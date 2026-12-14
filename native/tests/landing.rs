@@ -5,7 +5,7 @@ mod support;
 use slipjay_native::json::Json;
 use std::fs;
 use std::process::Stdio;
-use support::{Sandbox, path_of};
+use support::{Sandbox, Spawned, path_of};
 
 fn begin(sandbox: &Sandbox, spec: &str) -> (Json, std::path::PathBuf, Json) {
     let author = sandbox.claim(&format!("{spec}-author"), Some(std::process::id()));
@@ -171,9 +171,10 @@ fn a_lost_reply_after_publication_publishes_exactly_once() {
     let (_, worktree, auth) = begin(&sandbox, "SJ-ack");
     sandbox.write(&worktree.join("ack.txt"), "one\n");
     let submission = sandbox.commit_all(&worktree, "Land once");
-    let mut waiting = sandbox.client_command(&["land", "--spec", "SJ-ack"]);
+    // A bounded wait, and a guard that kills it if the test fails first.
+    let mut waiting = sandbox.client_command(&["land", "--spec", "SJ-ack", "--wait-seconds", "60"]);
     waiting.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = waiting.spawn().unwrap();
+    let mut child = Spawned::start(waiting);
     std::io::Write::write_all(&mut child.stdin.take().unwrap(), auth.dump().as_bytes()).unwrap();
     let inbox = sandbox.runner_root.join("inbox");
     sandbox.wait_for("the request in the runner inbox", || {
@@ -197,10 +198,7 @@ fn a_lost_reply_after_publication_publishes_exactly_once() {
     let crash_submission = sandbox.commit_all(&worktree, "Publish then crash");
     let (_, submitted) = sandbox.land("SJ-crash", &auth, &["--no-wait"]);
     let operation = submitted.str("operationId").unwrap().to_string();
-    let mut runner = std::process::Command::new(support::RUNNER);
-    sandbox.apply_env(&mut runner);
-    runner.args(["drain", "--state-root"]).arg(&sandbox.runner_root).env("SLIPJAY_NATIVE_FAULT", "runner-after-push");
-    assert_eq!(runner.output().unwrap().status.code(), Some(86));
+    assert_eq!(sandbox.faulted_drain("runner-after-push"), 86);
     let tip = sandbox.remote_main();
     assert_eq!(sandbox.publications(&operation), 1, "the push happened before the crash");
     sandbox.land("SJ-crash", &auth, &["--no-wait"]);
@@ -225,8 +223,14 @@ fn a_serving_runner_answers_a_waiting_client() {
     let sandbox = Sandbox::ready();
     let mut serve = std::process::Command::new(support::RUNNER);
     sandbox.apply_env(&mut serve);
-    serve.args(["serve", "--poll-ms", "50", "--state-root"]).arg(&sandbox.runner_root).stdout(Stdio::null());
-    let mut server = serve.spawn().unwrap();
+    // The idle exit is a backstop; the guard kills the server whenever the test ends.
+    serve
+        .args(["serve", "--poll-ms", "50", "--idle-exit-ms", "120000", "--state-root"])
+        .arg(&sandbox.runner_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut server = Spawned::start(serve);
     // Once the server holds the root, a second runner process is refused.
     sandbox.wait_for("the serving runner to hold its root", || sandbox.runner(&["drain"]).1.str("code") == Some("RUNNER_BUSY"));
     let (_, worktree, auth) = begin(&sandbox, "SJ-serve");

@@ -221,9 +221,17 @@ impl Sandbox {
 
     /// A live process standing in for the caller's controller, killed when dropped so a failing
     /// test never leaves it holding the test's output open.
-    pub fn controller(&self) -> ControllerProcess {
-        let child = Command::new("/bin/sleep").arg("600").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        ControllerProcess(child)
+    pub fn controller(&self) -> Spawned {
+        let mut sleep = Command::new("/bin/sleep");
+        sleep.arg("600").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        Spawned::start(sleep)
+    }
+
+    /// Runs one runner drain with `fault` injected and returns its exit code.
+    pub fn faulted_drain(&self, fault: &str) -> i32 {
+        let mut runner = self.command(RUNNER, &self.runner_root, &["drain"]);
+        runner.env("SLIPJAY_NATIVE_FAULT", fault).stdin(Stdio::null());
+        runner.output().unwrap().status.code().unwrap_or(-1)
     }
 
     /// An acquisition for `owner`, controlled by process `controller` (or none: recovery-required).
@@ -289,6 +297,46 @@ impl Sandbox {
         self.remote_main()
     }
 
+    /// Pushes a bystander's commit with the full `message` to integration.
+    pub fn advance_integration_with_message(&self, file: &str, text: &str, message: &str) -> String {
+        let clone = self.dir.join(format!("other-{}", random(3)));
+        self.git(&self.dir, &["clone", "-q", &self.remote.to_string_lossy(), &clone.to_string_lossy()]);
+        self.write(&clone.join(file), text);
+        self.commit_all(&clone, message);
+        self.git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+        self.remote_main()
+    }
+
+    /// Appends `count` ordinary commits to integration in one `git fast-import`.
+    pub fn advance_integration_by(&self, count: usize) -> String {
+        let tip = self.remote_main();
+        let mut stream = String::new();
+        for n in 1..=count {
+            let data = format!("history {n}\n");
+            let message = format!("Bystander change {n}\n");
+            stream.push_str(&format!(
+                "commit refs/heads/main\ncommitter Bystander <bystander@example.invalid> {} +0000\n",
+                1_700_000_000 + n
+            ));
+            stream.push_str(&format!("data {}\n{message}", message.len()));
+            if n == 1 {
+                stream.push_str(&format!("from {tip}\n"));
+            }
+            stream.push_str(&format!("M 100644 inline long-history.txt\ndata {}\n{data}\n", data.len()));
+        }
+        let mut command = Command::new(self.bin.join("git"));
+        self.apply_env(&mut command);
+        command.arg("-C").arg(&self.remote).args(["fast-import", "--quiet"]);
+        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(stream.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "fast-import failed: {}", String::from_utf8_lossy(&output.stderr));
+        let moved = self.remote_main();
+        assert_eq!(self.git(&self.remote, &["rev-list", "--count", &format!("{tip}..{moved}")]), count.to_string());
+        moved
+    }
+
     /// Commits on integration whose message carries `Slipjay-Operation: <id>`.
     pub fn publications(&self, operation: &str) -> usize {
         let log = self.git(&self.remote, &["log", "--format=%B%x1e", "main"]);
@@ -323,22 +371,29 @@ pub fn path_of(json: &Json, key: &str) -> PathBuf {
     PathBuf::from(json.str(key).unwrap_or_else(|| panic!("{key} missing from {}", json.dump())))
 }
 
-pub struct ControllerProcess(Child);
+/// A child process killed and reaped when dropped, so a failing test never leaves it running.
+pub struct Spawned(Child);
 
-impl std::ops::Deref for ControllerProcess {
+impl Spawned {
+    pub fn start(mut command: Command) -> Spawned {
+        Spawned(command.spawn().unwrap())
+    }
+}
+
+impl std::ops::Deref for Spawned {
     type Target = Child;
     fn deref(&self) -> &Child {
         &self.0
     }
 }
 
-impl std::ops::DerefMut for ControllerProcess {
+impl std::ops::DerefMut for Spawned {
     fn deref_mut(&mut self) -> &mut Child {
         &mut self.0
     }
 }
 
-impl Drop for ControllerProcess {
+impl Drop for Spawned {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();

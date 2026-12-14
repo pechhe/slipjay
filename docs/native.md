@@ -85,11 +85,22 @@ process holds a root at a time; another is refused with `RUNNER_BUSY`.
   strings), mean the landing is refused: the runner never publishes unverified.
 - **Publication.** A verified candidate is pushed with a lease on the exact tip it was
   verified on. If integration moved in the meantime, that attempt is recorded as
-  `base-moved` and the next one rebuilds and re-verifies on the new tip. Before each
-  attempt the runner looks for its own earlier publication on integration, so an
-  acknowledgement lost after a push is recovered as published, exactly once. A
-  verification a previous runner process did not finish is recorded as `interrupted` and
-  never published.
+  `base-moved` and the next one rebuilds and re-verifies on the new tip. A verification a
+  previous runner process did not finish is recorded as `interrupted` and never published.
+- **Lost acknowledgements.** Before each push the operation record durably holds the
+  attempt as `publishing`: operation, submission, candidate, the base it was verified on
+  and the attempt number. Before each attempt the runner settles that record against Git,
+  never against commit messages:
+  - **Published:** the recorded candidate is on integration's first-parent history, however
+    far integration has moved since, with the recorded base as its only parent and trailers
+    naming this operation. It is then recorded as published, exactly once.
+  - **Not landed:** integration still contains the base without the candidate. The push
+    provably did not land, and the next attempt verifies on the new tip; when the tip is
+    still the base, the same verified candidate is pushed again.
+  - **Uncertain:** anything else, such as rewritten history, a candidate merged in beside
+    the first-parent line, or a record that disagrees with the commit. The operation stays
+    non-terminal as `publication-uncertain`, with no new candidate, no publication and no
+    delivery, so retirement stays refused until an operator resolves it.
 
 ## Tests
 
@@ -98,6 +109,8 @@ bare remote, a primary clone, both roots, a private `HOME` and a `jj` on `PATH` 
 any call, and finishes by asserting `jj` never ran and the primary checkout is clean. They
 cover concurrent starts, interruption, controller loss, stale callers, failing and moving
 integration, conflicts, lost replies, single-instance serving, retirement and isolation.
+`reconciliation.rs` covers lost acknowledgements: a commit forging the runner's trailers, a
+publication more than 500 commits deep, and evidence that must fail closed.
 
 `bun scripts/test-native.ts` (the `native` lane of `bun run test:landing` and the nightly
 audit, for every candidate) builds both binaries with warnings denied and runs every suite,

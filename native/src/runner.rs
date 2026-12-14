@@ -9,8 +9,15 @@
 //! A candidate is the submission's changes merged onto the integration tip as a single commit
 //! whose parent is that tip. It publishes by a compare-and-swap push leased on the tip it was
 //! verified on; when integration moved, the next attempt prepares and verifies on the new tip
-//! (Decision #6144). Before every attempt the runner looks for its own earlier publication, so a
-//! retried operation never publishes twice.
+//! (Decision #6144).
+//!
+//! Before every attempt the runner reconciles from its own durable record, never from commit
+//! messages: an attempt is written as `publishing` (operation, submission, candidate, base,
+//! attempt) before its push, and it counts as published only when Git proves that exact candidate
+//! is on integration's first-parent history, however far integration has moved since, with the
+//! recorded parent and trailers. A push whose base integration still contains, without the
+//! candidate, has provably not landed: the next attempt verifies on the new tip. Anything else
+//! fails closed as `publication-uncertain`: no new candidate, no publication, no delivery.
 
 use crate::git::{self, Git};
 use crate::isolation::{self, RootKind};
@@ -23,8 +30,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MAX_ATTEMPTS_PER_PASS: usize = 5;
-const TRAILER_SCAN_DEPTH: &str = "500";
 const DEFAULT_CHECK_TIMEOUT_SECONDS: i64 = 1800;
+/// Attempt states whose candidate was verified and pushed, or may have been.
+const PUSHED: [&str; 3] = ["publishing", "publish-failed", "published"];
 
 pub struct Runner {
     pub root: PathBuf,
@@ -43,6 +51,18 @@ enum Step {
     Terminal(&'static str, Json),
     Retry(&'static str, Json),
     Again,
+}
+
+/// What the operation's durable record and integration together prove.
+enum Reconciled {
+    /// No push is unsettled: prepare and verify a new attempt on the tip.
+    Fresh,
+    /// The recorded, verified candidate is on integration.
+    Published,
+    /// The pushed candidate was verified on this exact tip and is not on it: push it again.
+    Republish(Json),
+    /// The evidence does not add up; nothing may be retried, published or delivered.
+    Uncertain(String),
 }
 
 fn same_location(a: &str, b: &str) -> bool {
@@ -301,14 +321,117 @@ impl Runner {
             .with_env("GIT_COMMITTER_EMAIL", &repo.committer_email))
     }
 
-    /// The commit on integration that carries this operation's trailer, if it was published.
-    fn find_publication(&self, mirror: &Git, tip: &str, operation_id: &str) -> Outcome<Option<String>> {
-        let log = mirror.ok(&["log", "--first-parent", "-n", TRAILER_SCAN_DEPTH, "--format=%H%x00%B%x1e", tip])?;
-        let trailer = format!("Slipjay-Operation: {operation_id}");
-        Ok(log.split('\x1e').find_map(|entry| {
-            let (sha, body) = entry.trim_start_matches('\n').split_once('\0')?;
-            body.lines().any(|line| line.trim() == trailer).then(|| sha.to_string())
-        }))
+    /// Settles every push this operation recorded against integration's actual history.
+    fn reconcile(&self, mirror: &Git, operation: &mut Json, tip: &str) -> Outcome<Reconciled> {
+        let attempts = operation.array("attempts").cloned().unwrap_or_default();
+        let label = |a: &Json| format!("attempt {} ({})", a.int("attempt").unwrap_or(0), a.str("state").unwrap_or("unknown"));
+        // Only this runner makes candidates, so any of them on integration must be a verified push.
+        let mut landed = Vec::new();
+        for (index, attempt) in attempts.iter().enumerate() {
+            let pushed = PUSHED.contains(&attempt.str("state").unwrap_or_default());
+            // A pushed attempt always records its candidate; a conflict or empty attempt never has one.
+            let Some(candidate) = attempt.get("candidate") else {
+                if pushed {
+                    return Ok(Reconciled::Uncertain(format!("{} records no candidate", label(attempt))));
+                }
+                continue;
+            };
+            let candidate = candidate.as_str().filter(|c| git::is_sha(c));
+            match candidate {
+                None => return Ok(Reconciled::Uncertain(format!("{} records a malformed candidate", label(attempt)))),
+                Some(candidate) if mirror.try_rev(candidate)?.as_deref() != Some(candidate) => {
+                    // Integration was just fetched, so a missing candidate is not on it; but a
+                    // pushed one missing from the mirror cannot be checked or pushed again.
+                    if pushed {
+                        return Ok(Reconciled::Uncertain(format!("{}'s candidate {candidate} is missing from the mirror", label(attempt))));
+                    }
+                }
+                Some(candidate) => {
+                    if mirror.is_ancestor(candidate, tip)? {
+                        landed.push(index);
+                    }
+                }
+            }
+        }
+        match landed.as_slice() {
+            [] => {}
+            [index] => {
+                let mut attempt = attempts[*index].clone();
+                if !PUSHED.contains(&attempt.str("state").unwrap_or_default()) {
+                    return Ok(Reconciled::Uncertain(format!(
+                        "{}'s candidate is on integration but was never pushed as verified",
+                        label(&attempt)
+                    )));
+                }
+                if let Some(problem) = self.disproves(mirror, operation, &attempt, tip)? {
+                    return Ok(Reconciled::Uncertain(format!("{}'s candidate is on integration, but {problem}", label(&attempt))));
+                }
+                if attempt.str("state") != Some("published") {
+                    attempt.set("state", "published");
+                    attempt.set("reconciled", true);
+                    self.set_attempt(operation, attempt)?;
+                }
+                return Ok(Reconciled::Published);
+            }
+            _ => return Ok(Reconciled::Uncertain("more than one candidate of this operation is on integration".to_string())),
+        }
+        let unsettled: Vec<&Json> = attempts.iter().filter(|a| PUSHED.contains(&a.str("state").unwrap_or_default())).collect();
+        let attempt = match unsettled.as_slice() {
+            [] => return Ok(Reconciled::Fresh),
+            [attempt] => (*attempt).clone(),
+            _ => return Ok(Reconciled::Uncertain("more than one attempt has an unsettled push".to_string())),
+        };
+        if attempt.str("state") == Some("published") {
+            return Ok(Reconciled::Uncertain(format!("{} is no longer on integration", label(&attempt))));
+        }
+        let base = attempt.str("base").filter(|b| git::is_sha(b)).unwrap_or_default().to_string();
+        if base == tip {
+            return Ok(Reconciled::Republish(attempt));
+        }
+        let moved_on = !base.is_empty() && mirror.try_rev(&base)?.as_deref() == Some(base.as_str()) && mirror.is_ancestor(&base, tip)?;
+        if !moved_on {
+            return Ok(Reconciled::Uncertain(format!(
+                "integration no longer contains the base {} was verified on, so its push can be neither proven nor ruled out",
+                label(&attempt)
+            )));
+        }
+        // Integration grew from the base without the candidate: the push provably did not land.
+        let mut attempt = attempt;
+        attempt.set("state", "base-moved");
+        attempt.set("movedTo", tip);
+        self.set_attempt(operation, attempt)?;
+        Ok(Reconciled::Fresh)
+    }
+
+    /// Why a candidate found on integration is not exactly the recorded publication, if it is not:
+    /// its one parent must be the recorded base, its trailers must name this operation, and it
+    /// must be on integration's first-parent history.
+    fn disproves(&self, mirror: &Git, operation: &Json, attempt: &Json, tip: &str) -> Outcome<Option<String>> {
+        let candidate = attempt.str("candidate").unwrap_or_default();
+        let base = attempt.str("base").unwrap_or_default();
+        let parents = mirror.ok(&["rev-list", "--parents", "-n", "1", candidate])?;
+        if parents.split_whitespace().skip(1).collect::<Vec<_>>() != [base] {
+            return Ok(Some(format!("its parents are not the recorded base {base}")));
+        }
+        let message = mirror.ok(&["log", "-1", "--format=%B", candidate])?;
+        let expected = [
+            format!("Slipjay-Spec: {}", operation.str("spec").unwrap_or_default()),
+            format!("Slipjay-Operation: {}", operation.str("operationId").unwrap_or_default()),
+            format!("Slipjay-Submission: {}", operation.str("submission").unwrap_or_default()),
+            format!("Slipjay-Attempt: {}", attempt.int("attempt").unwrap_or(0)),
+        ];
+        if let Some(missing) = expected.iter().find(|line| !message.lines().any(|l| l.trim() == line.as_str())) {
+            return Ok(Some(format!("its message lacks `{missing}`")));
+        }
+        if candidate != tip {
+            // The oldest first-parent commit after the candidate must have it as first parent.
+            let after = mirror.ok(&["rev-list", "--first-parent", &format!("{candidate}..{tip}")])?;
+            let oldest = after.lines().last().unwrap_or_default();
+            if oldest.is_empty() || mirror.ok(&["rev-parse", &format!("{oldest}^1")])? != candidate {
+                return Ok(Some("it was merged in beside integration's first-parent history".to_string()));
+            }
+        }
+        Ok(None)
     }
 
     fn fetch(&self, mirror: &Git, repo: &Repo, operation: &Json) -> Outcome<String> {
@@ -338,38 +461,20 @@ impl Runner {
                 Ok(tip) => tip,
                 Err(failure) => return Ok(Step::Retry("infrastructure", Json::from(failure.reason))),
             };
-            // An earlier pass may have published and lost its record: reconcile before anything else.
-            if let Some(published) = self.find_publication(&mirror, &tip, &id)? {
-                let mut attempts = operation.array("attempts").cloned().unwrap_or_default();
-                let found = attempts.iter_mut().find(|a| a.str("candidate") == Some(published.as_str()));
-                match found {
-                    Some(attempt) => {
-                        attempt.set("state", "published");
-                        attempt.set("reconciled", true);
-                    }
-                    None => attempts.push(
-                        Json::object()
-                            .with("attempt", i64::try_from(attempts.len() + 1).unwrap_or(0))
-                            .with("candidate", &published)
-                            .with("base", mirror.ok(&["rev-parse", &format!("{published}^")])?)
-                            .with("state", "published")
-                            .with("reconciled", true),
-                    ),
+            // An earlier pass may have pushed and lost its record: settle that before anything else.
+            let reconciled = self.reconcile(&mirror, operation, &tip).unwrap_or_else(|failure| {
+                Reconciled::Uncertain(format!("the recorded publication could not be checked: {}", failure.reason))
+            });
+            match reconciled {
+                Reconciled::Published => {
+                    return Ok(Step::Terminal("published", Json::from("the recorded verified candidate is on integration")));
                 }
-                operation.set("attempts", attempts);
-                return Ok(Step::Terminal("published", Json::from("the verified candidate is on integration")));
-            }
-            let pending = operation.array("attempts").and_then(|a| a.iter().find(|x| x.str("state") == Some("publishing")).cloned());
-            if let Some(mut attempt) = pending {
-                if attempt.str("base") == Some(tip.as_str()) {
-                    // Verified on this exact tip and never published: publish that same candidate.
-                    match self.publish(&mirror, repo, operation, &mut attempt, &branch)? {
-                        Some(step) => return Ok(step),
-                        None => continue,
-                    }
-                }
-                attempt.set("state", "base-moved");
-                self.set_attempt(operation, attempt)?;
+                Reconciled::Uncertain(reason) => return Ok(Step::Retry("publication-uncertain", Json::from(reason))),
+                Reconciled::Republish(mut attempt) => match self.publish(&mirror, repo, operation, &mut attempt, &branch)? {
+                    Some(step) => return Ok(step),
+                    None => continue,
+                },
+                Reconciled::Fresh => {}
             }
             let submitted = mirror.rev(&format!("refs/submissions/{id}"))?;
             if submitted != submission {
@@ -439,6 +544,10 @@ impl Runner {
     fn publish(&self, mirror: &Git, repo: &Repo, operation: &mut Json, attempt: &mut Json, branch: &str) -> Outcome<Option<Step>> {
         let candidate = attempt.str("candidate").unwrap_or_default().to_string();
         let base = attempt.str("base").unwrap_or_default().to_string();
+        // An empty or malformed side of the refspec would push something else, or delete the branch.
+        if !git::is_sha(&candidate) || !git::is_sha(&base) {
+            return Ok(Some(Step::Retry("publication-uncertain", Json::from("the attempt to publish names no exact candidate and base"))));
+        }
         attempt.set("state", "publishing");
         self.set_attempt(operation, attempt.clone())?;
         fault("runner-before-push");
