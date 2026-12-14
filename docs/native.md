@@ -84,21 +84,26 @@ process holds a root at a time; another is refused with `RUNNER_BUSY`.
   or malformed ones (an entry without an `executable`, or `args` that is not an array of
   strings), mean the landing is refused: the runner never publishes unverified.
 - **Publication.** A verified candidate is pushed with a lease on the exact tip it was
-  verified on. If integration moved in the meantime, that attempt is recorded as
-  `base-moved` and the next one rebuilds and re-verifies on the new tip. A verification a
-  previous runner process did not finish is recorded as `interrupted` and never published.
-- **Lost acknowledgements.** Before each push the operation record durably holds the
+  verified on. A push that fails is kept as `publish-failed`, because it may still have
+  landed; if integration moved, the runner fetches it again and settles the attempt as
+  below, so an ordinary move goes on to rebuild and re-verify on the new tip. A verification
+  a previous runner process did not finish is recorded as `interrupted` and never published.
+- **Lost acknowledgements.** When an attempt's checks pass, the runner binds it to that
+  exact candidate with a ref in its mirror, `refs/slipjay-verified/<operation>/attempt-<n>`,
+  written once and never moved. Before each push the operation record durably holds the
   attempt as `publishing`: operation, submission, candidate, the base it was verified on
   and the attempt number. Before each attempt the runner settles that record against Git,
-  never against commit messages:
+  never against commit messages. First every pushed attempt must still be its verified
+  intent: its candidate is the one bound to its attempt number, that commit's only parent
+  is the recorded base, and its tree is the merge of that base and the submission. A
+  record that fails any of these is uncertain, whatever integration shows. Then:
   - **Published:** the recorded candidate is on integration's first-parent history, however
-    far integration has moved since, with the recorded base as its only parent and trailers
-    naming this operation. It is then recorded as published, exactly once.
+    far integration has moved since. It is then recorded as published, exactly once.
   - **Not landed:** integration still contains the base without the candidate. The push
     provably did not land, and the next attempt verifies on the new tip; when the tip is
     still the base, the same verified candidate is pushed again.
   - **Uncertain:** anything else, such as rewritten history, a candidate merged in beside
-    the first-parent line, or a record that disagrees with the commit. The operation stays
+    the first-parent line, or a record that is not its verified intent. The operation stays
     non-terminal as `publication-uncertain`, with no new candidate, no publication and no
     delivery, so retirement stays refused until an operator resolves it.
 
@@ -110,7 +115,9 @@ any call, and finishes by asserting `jj` never ran and the primary checkout is c
 cover concurrent starts, interruption, controller loss, stale callers, failing and moving
 integration, conflicts, lost replies, single-instance serving, retirement and isolation.
 `reconciliation.rs` covers lost acknowledgements: a commit forging the runner's trailers, a
-publication more than 500 commits deep, and evidence that must fail closed.
+publication more than 500 commits deep, a push whose reply is lost while integration moves
+on, and evidence that must fail closed, including a record naming another existing commit
+as its candidate.
 
 `bun scripts/test-native.ts` (the `native` lane of `bun run test:landing` and the nightly
 audit, for every candidate) builds both binaries with warnings denied and runs every suite,
