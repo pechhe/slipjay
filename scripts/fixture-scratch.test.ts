@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFixtureScratch } from "./fixture-scratch.ts";
@@ -23,9 +23,14 @@ test("a preferred root this process may not write to leaves the temp directory t
   chmodSync(readOnly, 0o500);
   try {
     // A read-only agent shell is this case: /dev/shm refuses the directory, and every write must go to $TMPDIR.
-    const scratch = createFixtureScratch([readOnly, tmpdir()]);
-    expect(scratch.startsWith(join(realpathSync(tmpdir()), scratchName))).toBe(true);
-    rmSync(scratch, { recursive: true, force: true });
+    // On macOS $TMPDIR can reach /private/var through /var.
+    const temp = join(parent, "temp");
+    const alias = join(parent, "alias");
+    mkdirSync(temp);
+    symlinkSync(temp, alias, "dir");
+    const scratch = createFixtureScratch([readOnly, alias]);
+    expect(realpathSync(scratch).startsWith(join(temp, scratchName))).toBe(true);
+    expect(statSync(scratch).isDirectory()).toBe(true);
   } finally {
     chmodSync(readOnly, 0o700);
     rmSync(parent, { recursive: true, force: true });
